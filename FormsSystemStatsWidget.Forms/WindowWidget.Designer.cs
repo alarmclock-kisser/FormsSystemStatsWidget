@@ -85,6 +85,11 @@
             toolStripTextBox_modelsDirectory = new ToolStripTextBox();
             toolStripComboBox_ggufModels = new ToolStripComboBox();
             toolStripMenuItem_loadMmproj = new ToolStripMenuItem();
+            toolStripMenuItem_specDraft = new ToolStripMenuItem();
+            toolStripMenuItem_specDraftNMax = new ToolStripMenuItem();
+            toolStripMenuItem_specDraftPMin = new ToolStripMenuItem();
+            toolStripTextBox_specDraftNMax = new ToolStripTextBox();
+            toolStripTextBox_specDraftPMin = new ToolStripTextBox();
             toolStripMenuItem_loopDetectionEnabled = new ToolStripMenuItem();
             toolStripSeparator_loopDetection = new ToolStripSeparator();
             toolStripMenuItem_triggerAfter = new ToolStripMenuItem();
