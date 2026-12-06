@@ -1,93 +1,428 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Text;
+using System.IO;
+using System.Linq;
+using System.Text.RegularExpressions;
 
 namespace FormsSystemStatsWidget.Core
 {
-    public static class LlamaCppModelLoader
+    public sealed class LlamaModel
+    {
+        public string Name { get; init; } = string.Empty;
+        public string MultipartTag { get; init; } = string.Empty;
+        public bool IsMultipart => !string.IsNullOrEmpty(MultipartTag);
+        public string DisplayName => IsMultipart ? $"{Name} [Multipart ({MultipartTag})]" : Name;
+        public IReadOnlyList<string> ModelFilePaths { get; init; } = Array.Empty<string>();
+        public string? MmprojFilePath { get; init; }
+        public string? MtpDir { get; init; }
+        public string? DSparkDir { get; init; }
+        public long TotalSizeBytes { get; init; }
+        public DateTime CreatedUtc { get; init; }
+    }
+
+    public partial class LlamaCppModelLoader
     {
         public static string GgufModelsDirectory { get; set; } = $@"D:\\Models\GGUF\Others";
-        public static string[] ModelFilePaths => GetModelFilePaths();
-
 
         /// <summary>
-        /// Get all model file paths in the GGUF models directory, sorted by newest created model file first.
+        /// Regex to filter mmproj (multimodal projector) files so they are never
+        /// recognized as main model weights. 'mmproj' substring somewhere in the
+        /// file name with a .gguf extension.
         /// </summary>
-        /// <param name="mmprojRegex">Optional regex to filter mmproj files, so they won't get recognized as main model file. Default value filters for *mmproj*.gguf ('mmproj' substring somewhere in file name and with .gguf extension)</param>
-        /// <returns>Array of model file paths.</returns>
-        public static string[] GetModelFilePaths(string? mmprojRegex = @".*mmproj.*\.gguf$")
+        [GeneratedRegex(@"(?i)mmproj.*\.gguf$")]
+        private static partial Regex MmprojRegex();
+
+        /// <summary>
+        /// Parses a trailing part pattern from a file name (without extension).
+        /// Supports "NNN-of-MMM", "partNNN-MMM", and bare "NNN" styles.
+        /// Returns (partNumber, totalParts, trailingToken) or null if no pattern.
+        /// </summary>
+        internal static (int? PartNumber, string? Total, string? Token)? TryParseTrailingPart(string fileName)
         {
-            if (!System.IO.Directory.Exists(GgufModelsDirectory))
+            // Find the last separator (before trailing digits)
+            int endOfDigits = fileName.Length;
+            while (endOfDigits > 0 && char.IsDigit(fileName[endOfDigits - 1])) endOfDigits--;
+            if (endOfDigits == 0) return null;
+            char sep = fileName[endOfDigits - 1];
+            if (sep != '-' && sep != '_' && sep != ' ' && sep != '.') return null;
+            string trailing = fileName[endOfDigits..];
+
+            // "partNNN-MMM"
+            string before = fileName[..(endOfDigits - 1)];
+            var pm = Regex.Match(before, @"part(\d{1,5})$", RegexOptions.IgnoreCase);
+            if (pm.Success)
+            {
+                // Token = "partNNN-MMM" (the full pattern including the total)
+                int tokenStart = before.Length - pm.Length;
+                string fullToken = fileName[tokenStart..];
+                return (int.Parse(pm.Groups[1].Value), trailing, fullToken);
+            }
+
+            // "NNN-of-MMM" — trailing is "MMM", look for "NNN-of" before it
+            var ofM = Regex.Match(before, @"(\d{1,5})[-_. ]+of[-_. ]?$", RegexOptions.IgnoreCase);
+            if (ofM.Success)
+            {
+                // Token = "NNN-of-MMM" (the full pattern including the total)
+                string token = ofM.Value + "-" + trailing;
+                // But we need the actual separators. The token should be the part of the
+                // file name that is NOT the base name.
+                // base = fileName[..(endOfDigits - 1 - ofM.Length)]
+                // token = fileName[(endOfDigits - 1 - ofM.Length)..]
+                int tokenStart = before.Length - ofM.Length;
+                string fullToken = fileName[tokenStart..];
+                return (int.Parse(ofM.Groups[1].Value), trailing, fullToken);
+            }
+
+            // Bare N (only if it's a reasonable number, not a single digit that's part of a name)
+            if (trailing.Length >= 2 && endOfDigits > 4 && Regex.IsMatch(trailing, @"^\d{2,5}$"))
+            {
+                return (int.Parse(trailing), null, trailing);
+            }
+
+            return null;
+        }
+
+        public static List<LlamaModel> GetModels()
+        {
+            if (!Directory.Exists(GgufModelsDirectory))
             {
                 return [];
             }
 
-            // Get all model root dirs in the GGUF models directory (a model root dir contains at least one GGUF file, smaller one is optionally *mmproj*.gguf, get return biggest gguf file path)
-            var modelRootDirs = System.IO.Directory.GetDirectories(GgufModelsDirectory);
-            var modelFilePaths = new List<string>();
+            var models = new List<LlamaModel>();
+            var modelRootDirs = Directory.GetDirectories(GgufModelsDirectory);
+
             foreach (var modelRootDir in modelRootDirs)
             {
-                var ggufFiles = System.IO.Directory.GetFiles(modelRootDir, "*.gguf");
-                if (ggufFiles.Length > 0)
+                string[] ggufFiles;
+                try
                 {
-                    // Get the biggest gguf file path
-                    var biggestGgufFilePath = ggufFiles.OrderByDescending(f => new System.IO.FileInfo(f).Length).First();
-                    
-                    if (string.IsNullOrEmpty(mmprojRegex))
+                    ggufFiles = Directory.GetFiles(modelRootDir, "*.gguf");
+                }
+                catch (Exception ex)
+                {
+                    Logger.Log($"[ModelLoader] Could not list GGUF files in '{modelRootDir}': {ex.Message}");
+                    continue;
+                }
+
+                if (ggufFiles.Length == 0)
+                {
+                    continue;
+                }
+
+                // Separate mmproj files (multimodal projector) from model weights
+                var weightFiles = new List<string>();
+                string? mmprojFile = null;
+                foreach (var file in ggufFiles)
+                {
+                    if (MmprojRegex().IsMatch(file))
                     {
-                        modelFilePaths.Add(biggestGgufFilePath);
+                        mmprojFile = file;
                     }
                     else
                     {
-                        if (!System.Text.RegularExpressions.Regex.IsMatch(biggestGgufFilePath, mmprojRegex))
-                        {
-                            modelFilePaths.Add(biggestGgufFilePath);
-                        }
+                        weightFiles.Add(file);
                     }
+                }
+
+                if (weightFiles.Count == 0)
+                {
+                    Logger.Log($"[ModelLoader] Root dir '{modelRootDir}' contains only mmproj files, skipping.");
+                    continue;
+                }
+
+                var model = BuildModelFromRootDir(modelRootDir, weightFiles, mmprojFile);
+                if (model != null)
+                {
+                    models.Add(model);
                 }
             }
 
             // Sort by newest created model file first
-            modelFilePaths = modelFilePaths.OrderByDescending(f => new System.IO.FileInfo(f).CreationTimeUtc).ToList();
+            models.Sort((a, b) => b.CreatedUtc.CompareTo(a.CreatedUtc));
 
-            Logger.Log($"Found {modelFilePaths.Count} model(s) in GGUF models directory: {GgufModelsDirectory}");
-            return modelFilePaths.ToArray();
+            Logger.Log($"Found {models.Count} model(s) in GGUF models directory: {GgufModelsDirectory}");
+            return models;
+        }
+
+        public static LlamaModel? GetModel(string modelName) => GetModels().FirstOrDefault(m => m.Name == modelName);
+
+        // Test seam
+        internal static (string? BaseName, List<string> OrderedParts) GroupMultipartFilesForTest(List<string> weightFiles) => GroupMultipartFiles(weightFiles);
+
+        /// <summary>
+        /// Returns the part file paths (in numeric order) for a model root dir, or a single
+        /// file path for a non-multipart model.
+        /// </summary>
+        public static List<string> GetModelWeightFiles(string modelRootDir)
+        {
+            var weightFiles = new List<string>();
+            foreach (var file in Directory.GetFiles(modelRootDir, "*.gguf"))
+            {
+                if (!MmprojRegex().IsMatch(file))
+                {
+                    weightFiles.Add(file);
+                }
+            }
+
+            if (weightFiles.Count == 0)
+            {
+                return [];
+            }
+
+            var (baseName, parts) = GroupMultipartFiles(weightFiles);
+            if (parts.Count > 1)
+            {
+                return parts;
+            }
+
+            // Not multipart: return the biggest non-mmproj file
+            return [weightFiles.OrderByDescending(f => new FileInfo(f).Length).First()];
         }
 
         public static string? GetModelMmprojFilePath(string modelFilePathOrName)
         {
-            if (!File.Exists(modelFilePathOrName))
-            {
-                // Try resolving file name with model directory
-                modelFilePathOrName = System.IO.Path.Combine(GgufModelsDirectory, modelFilePathOrName);
-            }
-            else
-            {
-                modelFilePathOrName = System.IO.Path.GetDirectoryName(modelFilePathOrName) ?? string.Empty;
-                if (!Directory.Exists(modelFilePathOrName))
-                {
-                    return null;
-                }
-            }
-
-            var modelRootDir = System.IO.Path.GetFullPath(modelFilePathOrName);
-            if (modelRootDir == null)
+            string? rootDir = ResolveModelRootDir(modelFilePathOrName);
+            if (rootDir == null || !Directory.Exists(rootDir))
             {
                 return null;
             }
 
-            var ggufFiles = System.IO.Directory.GetFiles(modelRootDir, "*.gguf");
-            if (ggufFiles.Length <= 1)
+            var mmprojFiles = Directory.GetFiles(rootDir, "*.gguf").Where(f => MmprojRegex().IsMatch(f)).ToList();
+            if (mmprojFiles.Count == 0)
             {
-                Logger.Log($"Model root dir {modelRootDir} does not contain more than 1 GGUF file, skip searching for mmproj file.");
+                Logger.Log($"[ModelLoader] No mmproj file in '{rootDir}'.");
                 return null;
             }
 
-            var smallerGgufFile = ggufFiles.OrderBy(f => new System.IO.FileInfo(f).Length).First();
-            Logger.Log($"Found smaller GGUF file: {smallerGgufFile} (probably the mmproj file)");
-            return smallerGgufFile;
+            var selected = mmprojFiles.OrderByDescending(f => new FileInfo(f).Length).First();
+            Logger.Log($"[ModelLoader] Found mmproj file: {selected}");
+            return selected;
         }
 
+        /// <summary>
+        /// Resolve a model name (as shown in the UI, e.g. "Qwen4-35B-A3B-UD-IQ1_M [Multipart (00001-of-00002)]"),
+        /// a part file name (e.g. "Qwen4-35B-A3B-UD-IQ1_M 00001-of-00002"), or a full file path
+        /// to the model's root directory.
+        /// </summary>
+        public static string? ResolveModelRootDir(string modelIdOrPartPath)
+        {
+            if (string.IsNullOrWhiteSpace(modelIdOrPartPath))
+            {
+                return null;
+            }
 
+            string id = modelIdOrPartPath.Trim();
+
+            // 1) A full path to an existing file (e.g. a part file from /v1/models)
+            if (id.Contains('\\') || id.Contains('/'))
+            {
+                if (File.Exists(id))
+                {
+                    return Path.GetDirectoryName(Path.GetFullPath(id));
+                }
+
+                // Might be a part file name without the directory - try it inside the models directory
+                string candidate = Path.Combine(GgufModelsDirectory, Path.GetFileName(id));
+                if (File.Exists(candidate))
+                {
+                    return Path.GetDirectoryName(Path.GetFullPath(candidate));
+                }
+
+                return null;
+            }
+
+            // 2) A model name as listed in the UI - strip the [Multipart ...] suffix and look up
+            string plainName = id;
+            int bracketIndex = id.IndexOf(" [Multipart", StringComparison.Ordinal);
+            if (bracketIndex > 0)
+            {
+                plainName = id[..bracketIndex];
+            }
+
+            var model = GetModels().FirstOrDefault(m => m.Name == plainName);
+            if (model != null)
+            {
+                return Path.GetDirectoryName(Path.GetFullPath(model.ModelFilePaths[0]));
+            }
+
+            // 3) A part file name (e.g. "Qwen4-35B-A3B-UD-IQ1_M 00001-of-00002") -
+            //    find it directly in the models directory
+            string partCandidate = Path.Combine(GgufModelsDirectory, id + ".gguf");
+            if (File.Exists(partCandidate))
+            {
+                return Path.GetDirectoryName(Path.GetFullPath(partCandidate));
+            }
+
+            // 4) Last resort: the name might be the base name of a multipart model
+            var baseMatch = GetModels().FirstOrDefault(m => m.Name.StartsWith(id, StringComparison.OrdinalIgnoreCase)
+                || (m.IsMultipart && m.ModelFilePaths.Any(p => p.Contains(id, StringComparison.OrdinalIgnoreCase))));
+            if (baseMatch != null)
+            {
+                return Path.GetDirectoryName(Path.GetFullPath(baseMatch.ModelFilePaths[0]));
+            }
+
+            return null;
+        }
+
+        private static LlamaModel? BuildModelFromRootDir(string modelRootDir, List<string> weightFiles, string? mmprojFile)
+        {
+            string? mtpDir = null;
+            string? dSparkDir = null;
+            try
+            {
+                var subDirs = Directory.GetDirectories(modelRootDir);
+                mtpDir = subDirs.FirstOrDefault(d =>
+                    d.EndsWith("mtp", StringComparison.OrdinalIgnoreCase)
+                    && Directory.Exists(d)
+                    && Directory.GetFiles(d, "*.gguf").Length > 0);
+                dSparkDir = subDirs.FirstOrDefault(d =>
+                    d.EndsWith("dspark", StringComparison.OrdinalIgnoreCase)
+                    && Directory.Exists(d)
+                    && Directory.GetFiles(d, "*.gguf").Length > 0);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[ModelLoader] Could not list sub directories in '{modelRootDir}': {ex.Message}");
+            }
+
+            if (weightFiles.Count == 1)
+            {
+                string path = weightFiles[0];
+                return new LlamaModel
+                {
+                    Name = Path.GetFileNameWithoutExtension(path),
+                    ModelFilePaths = [path],
+                    MmprojFilePath = mmprojFile,
+                    MtpDir = mtpDir,
+                    DSparkDir = dSparkDir,
+                    TotalSizeBytes = new FileInfo(path).Length,
+                    CreatedUtc = new FileInfo(path).CreationTimeUtc
+                };
+            }
+
+            var (baseName, parts) = GroupMultipartFiles(weightFiles);
+
+            if (parts.Count > 1 && baseName != null)
+            {
+                string tag = DescribeParts(parts);
+                Logger.Log($"[ModelLoader] Multipart model detected in '{modelRootDir}': {baseName} [{tag}] ({parts.Count} part(s))");
+                return new LlamaModel
+                {
+                    Name = baseName,
+                    MultipartTag = tag,
+                    ModelFilePaths = parts,
+                    MmprojFilePath = mmprojFile,
+                    MtpDir = mtpDir,
+                    DSparkDir = dSparkDir,
+                    TotalSizeBytes = parts.Sum(f => new FileInfo(f).Length),
+                    CreatedUtc = parts.Select(f => new FileInfo(f).CreationTimeUtc).Max()
+                };
+            }
+
+            // No common base name across multiple weight files: fall back to biggest file
+            Logger.Log($"[ModelLoader] Warning: {weightFiles.Count} weight files in '{modelRootDir}' do not form a multipart set, using biggest file only.");
+            var biggest = weightFiles.OrderByDescending(f => new FileInfo(f).Length).First();
+            return new LlamaModel
+            {
+                Name = Path.GetFileNameWithoutExtension(biggest),
+                ModelFilePaths = [biggest],
+                MmprojFilePath = mmprojFile,
+                MtpDir = mtpDir,
+                DSparkDir = dSparkDir,
+                TotalSizeBytes = new FileInfo(biggest).Length,
+                CreatedUtc = new FileInfo(biggest).CreationTimeUtc
+            };
+        }
+
+        /// <summary>
+        /// Rebuilds the display tag for a multipart model from the part file name.
+        /// E.g. "00001-of-00002" or "part0001-0002".
+        /// </summary>
+        private static string DescribeParts(List<string> orderedParts)
+        {
+            string fileName = Path.GetFileNameWithoutExtension(orderedParts[0]);
+            var partInfo = TryParseTrailingPart(fileName);
+            if (partInfo == null)
+            {
+                return orderedParts.Count.ToString();
+            }
+
+            // Use the raw token for the display tag (preserves leading zeros)
+            // The token is the full pattern like "00001-of-00002" or "part0001-0002"
+            string token = partInfo.Value.Token ?? string.Empty;
+            // For "NNN-of-MMM" style, extract "NNN-of-MMM" from the token
+            var ofM = Regex.Match(token, @"(\d+)-of-(\d+)", RegexOptions.IgnoreCase);
+            if (ofM.Success)
+            {
+                return ofM.Value;
+            }
+            // For "partNNN-MMM" style, extract "partNNN-MMM"
+            var pm = Regex.Match(token, @"part\d+[-_]\d+", RegexOptions.IgnoreCase);
+            if (pm.Success)
+            {
+                return pm.Value;
+            }
+            // Bare N
+            var bareM = Regex.Match(token, @"\d+", RegexOptions.IgnoreCase);
+            if (bareM.Success)
+            {
+                return bareM.Value;
+            }
+            return orderedParts.Count.ToString();
+        }
+
+        /// <summary>
+        /// Groups the weight files of a model root dir into (baseName, orderedParts).
+        /// A multipart set is recognized when all part files carry a trailing part pattern
+        /// (any numbering scheme) and the base names (file name minus the trailing pattern)
+        /// are identical. Parts are ordered by their numeric part number.
+        /// </summary>
+        private static (string? BaseName, List<string> OrderedParts) GroupMultipartFiles(List<string> weightFiles)
+        {
+            var parsed = new List<(string FileName, int? PartNumber, string? Total, string? Token, string Raw)>();
+            foreach (var file in weightFiles)
+            {
+                string fileName = Path.GetFileNameWithoutExtension(file);
+                var partInfo = TryParseTrailingPart(fileName);
+                if (partInfo == null)
+                {
+                    return (null, weightFiles);
+                }
+                parsed.Add((fileName, partInfo.Value.PartNumber, partInfo.Value.Total, partInfo.Value.Token, file));
+            }
+
+            // All parts must share the same base name (file name minus the trailing pattern)
+            var baseNames = parsed
+                .Select(p =>
+                {
+                    string token = p.Token ?? string.Empty;
+                    string name = p.FileName ?? string.Empty;
+                    int idx = name.Length - token.Length;
+                    if (idx <= 0) return name;
+                    return name[..idx].TrimEnd('-', '_', ' ', '.');
+                })
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+            if (baseNames.Count != 1)
+            {
+                return (null, weightFiles);
+            }
+
+            string commonBase = baseNames[0];
+            if (string.IsNullOrEmpty(commonBase))
+            {
+                return (null, weightFiles);
+            }
+
+            // Order parts by the numeric part number
+            var ordered = parsed
+                .OrderBy(p => p.PartNumber ?? int.MaxValue)
+                .ThenBy(p => p.FileName, StringComparer.Ordinal)
+                .Select(p => p.Raw)
+                .ToList();
+
+            return (commonBase, ordered);
+        }
     }
 }

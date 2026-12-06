@@ -294,7 +294,7 @@ namespace FormsSystemStatsWidget.Forms
                 {
                     LlamaCppModelLoader.GgufModelsDirectory = Path.GetFullPath(path);
 
-                    string[] modelIds = LlamaCppModelLoader.GetModelFilePaths().Select(path => Path.GetFileNameWithoutExtension(path) ?? "").ToArray();
+                    string[] modelIds = LlamaCppModelLoader.GetModels().Select(model => model.DisplayName).ToArray();
                     this.toolStripComboBox_ggufModels.Items.Clear();
                     this.toolStripComboBox_ggufModels.Items.AddRange(modelIds);
                 }
@@ -325,15 +325,44 @@ namespace FormsSystemStatsWidget.Forms
             if (!File.Exists(selectedModel))
             {
                 // Try to find the model file name with or without extension in the specified models directory
-                selectedModel = LlamaCppModelLoader.ModelFilePaths.FirstOrDefault(path => path.Contains(selectedModel, StringComparison.OrdinalIgnoreCase));
-                if (!File.Exists(selectedModel))
+                var selectedModelEntry = LlamaCppModelLoader.GetModels().FirstOrDefault(path => path.DisplayName.Contains(selectedModel, StringComparison.OrdinalIgnoreCase));
+                selectedModel = selectedModelEntry?.ModelFilePaths.FirstOrDefault()
+                    ?? LlamaCppModelLoader.GetModelWeightFiles(LlamaCppModelLoader.ResolveModelRootDir(selectedModel) ?? string.Empty).FirstOrDefault()
+                    ?? string.Empty;
+                if (string.IsNullOrEmpty(selectedModel) || !File.Exists(selectedModel))
                 {
                     _ = MessageBox.Show(this, $"The selected model file does not exist:\n{selectedModel}", "Model File Not Found", MessageBoxButtons.OK, MessageBoxIcon.Error);
                     return;
                 }
             }
 
-            string? mmprojFilePath = this.toolStripMenuItem_loadMmproj.Checked ? LlamaCppModelLoader.GetModelMmprojFilePath(selectedModel) : null;
+            string modelRootDir = Path.GetDirectoryName(Path.GetFullPath(selectedModel)) ?? string.Empty;
+            List<string> modelWeightFiles = LlamaCppModelLoader.GetModelWeightFiles(modelRootDir);
+
+            // Persist the mmproj / spec-draft toggles
+            this._persistentSettings.LoadMmproj = this.toolStripMenuItem_loadMmproj.Checked;
+            this._persistentSettings.LoadSpecDraft = this.toolStripMenuItem_specDraft.Checked;
+            this.SavePersistentSettings();
+
+            string? mmprojFilePath = this.toolStripMenuItem_loadMmproj.Checked ? LlamaCppModelLoader.GetModelMmprojFilePath(modelRootDir) : null;
+
+            // Speculative decoding: MTP or dspark sub dir in the model root dir
+            string? mtpDir = LlamaCppModelLoader.GetModel(modelRootDir)?.MtpDir;
+            string? dSparkDir = LlamaCppModelLoader.GetModel(modelRootDir)?.DSparkDir;
+            bool specDraftEnabled = this.toolStripMenuItem_specDraft.Checked && (mtpDir != null || dSparkDir != null);
+            string? specDraftModelFile = null;
+            if (specDraftEnabled)
+            {
+                specDraftModelFile = mtpDir != null
+                    ? LlamaCppModelLoader.GetModelWeightFiles(mtpDir).FirstOrDefault()
+                    : LlamaCppModelLoader.GetModelWeightFiles(dSparkDir!).FirstOrDefault();
+                if (string.IsNullOrEmpty(specDraftModelFile) || !File.Exists(specDraftModelFile))
+                {
+                    specDraftModelFile = null;
+                }
+            }
+            int specDraftNMax = int.TryParse(this.toolStripTextBox_specDraftNMax.Text.Trim(), out int parsedNMax) && parsedNMax > 0 ? parsedNMax : 3;
+            float specDraftPMin = float.TryParse(this.toolStripTextBox_specDraftPMin.Text.Trim(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out float parsedPMin) ? parsedPMin : 0.1f;
 
             int contextSize = this.toolStripTextBox_contextSize.Text.Trim() != "" && int.TryParse(this.toolStripTextBox_contextSize.Text.Trim(), out int parsedContextSize) ? parsedContextSize : 8192;
             int batchSize = this.toolStripTextBox_batchSize.Text.Trim() != "" && int.TryParse(this.toolStripTextBox_batchSize.Text.Trim(), out int parsedBatchSize) ? parsedBatchSize : 1024;
@@ -364,10 +393,21 @@ namespace FormsSystemStatsWidget.Forms
             // Aggregate CMD call (Single Line)
             var sb = new StringBuilder();
             _ = sb.Append($"llama-server ");
-            _ = sb.Append($"-m \"{selectedModel}\" ");
+            // Multipart models: one -m argument per part file, in part order
+            foreach (var weightFile in modelWeightFiles)
+            {
+                _ = sb.Append($"-m \"{weightFile}\" ");
+            }
             if (mmprojFilePath != null)
             {
                 _ = sb.Append($"--mmproj \"{mmprojFilePath}\" ");
+            }
+            if (specDraftEnabled && specDraftModelFile != null)
+            {
+                _ = sb.Append($"--spec-type {(mtpDir != null ? "draft-mtp" : "draft-dspark")} ");
+                _ = sb.Append($"--spec-draft-model \"{specDraftModelFile}\" ");
+                _ = sb.Append($"--spec-draft-n-max {specDraftNMax} ");
+                _ = sb.Append($"--spec-draft-p-min {specDraftPMin.ToString(System.Globalization.CultureInfo.InvariantCulture)} ");
             }
             _ = sb.Append($"-c {contextSize} ");
             _ = sb.Append($"-b {batchSize} ");
@@ -500,6 +540,22 @@ namespace FormsSystemStatsWidget.Forms
                     int commandLineCount = commandEnd >= 0 ? commandEnd - commandStart : lines.Length - commandStart;
                     LlamaOllamaBridge.ModelLoadArguments = string.Join(" ", lines, commandStart, commandLineCount).Replace("^", string.Empty, StringComparison.Ordinal).Trim();
                 }
+                // Extract spec-draft parameters from the command lines (they live on the llama-server command, not in the :: comment block)
+                string commandText = string.Join(" ", lines, commandStart, commandEnd >= 0 ? commandEnd - commandStart : lines.Length - commandStart).Replace("^", string.Empty, StringComparison.Ordinal);
+                if (System.Text.RegularExpressions.Regex.IsMatch(commandText, @"--spec-draft-n-max\s+(\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                {
+                    string nMax = System.Text.RegularExpressions.Regex.Match(commandText, @"--spec-draft-n-max\s+(\d+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase).Groups[1].Value;
+                    this.toolStripTextBox_specDraftNMax.Text = nMax;
+                    this._persistentSettings.SpecDraftNMax = int.Parse(nMax);
+                }
+                if (System.Text.RegularExpressions.Regex.IsMatch(commandText, @"--spec-draft-p-min\s+(\d+(?:\.\d+)?)", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                {
+                    string pMin = System.Text.RegularExpressions.Regex.Match(commandText, @"--spec-draft-p-min\s+(\d+(?:\.\d+)?)", System.Text.RegularExpressions.RegexOptions.IgnoreCase).Groups[1].Value;
+                    this.toolStripTextBox_specDraftPMin.Text = pMin;
+                    this._persistentSettings.SpecDraftPMin = float.Parse(pMin, System.Globalization.CultureInfo.InvariantCulture);
+                }
+                this.SavePersistentSettings();
+
                 string[] inferenceParamsLines = lines.Where(line => line.TrimStart().StartsWith("::")).ToArray();
                 LlamaOllamaBridge.UserDefinedTemperature = inferenceParamsLines.Select(line => line.TrimStart().Substring(2).Trim()).Where(param => param.StartsWith("temperature=")).Select(param => param.Substring("temperature=".Length)).Select(value => float.TryParse(value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out float temp) ? temp : 0.75f).FirstOrDefault();
                 LlamaOllamaBridge.UserDefinedRepetitionPenalty = inferenceParamsLines.Select(line => line.TrimStart().Substring(2).Trim()).Where(param => param.StartsWith("repetition_penalty=")).Select(param => param.Substring("repetition_penalty=".Length)).Select(value => float.TryParse(value, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out float penalty) ? penalty : 1.1f).FirstOrDefault();
@@ -1231,7 +1287,11 @@ namespace FormsSystemStatsWidget.Forms
                 return;
             }
 
-            string? mmprojPath = LlamaCppModelLoader.GetModelMmprojFilePath(selectedModel);
+            // Resolve the model root dir from the selected display name
+            string? modelRootDir = LlamaCppModelLoader.ResolveModelRootDir(selectedModel);
+            var model = modelRootDir != null ? LlamaCppModelLoader.GetModel(modelRootDir) : null;
+
+            string? mmprojPath = modelRootDir != null ? LlamaCppModelLoader.GetModelMmprojFilePath(modelRootDir) : null;
             this.toolStripMenuItem_loadMmproj.Enabled = mmprojPath != null;
             if (!this.toolStripMenuItem_loadMmproj.Enabled || mmprojPath == null)
             {
@@ -1242,7 +1302,23 @@ namespace FormsSystemStatsWidget.Forms
             {
                 float mmprojSizeMb = new FileInfo(mmprojPath).Length / 1_048_576f;
                 this.toolStripMenuItem_loadMmproj.Text = $"Try load MMProj (+ {mmprojSizeMb:F2} MB)";
-                this.toolStripMenuItem_loadMmproj.Checked = true;
+                this.toolStripMenuItem_loadMmproj.Checked = this._persistentSettings.LoadMmproj;
+            }
+
+            // Spec-draft (MTP / dspark) sub dir detection
+            string specLabel = "No Spec-Draft (MTP/dspark) available.";
+            bool specAvailable = model != null && (model.MtpDir != null || model.DSparkDir != null);
+            if (specAvailable)
+            {
+                string kind = model!.MtpDir != null ? "MTP" : "dspark";
+                float specSizeMb = LlamaCppModelLoader.GetModelWeightFiles(model!.MtpDir ?? model.DSparkDir!).Sum(f => new FileInfo(f).Length) / 1_048_576f;
+                specLabel = $"Try load Spec-Draft ({kind}) (+ {specSizeMb:F2} MB)";
+            }
+            this.toolStripMenuItem_specDraft.Enabled = specAvailable;
+            this.toolStripMenuItem_specDraft.Text = specLabel;
+            if (!specAvailable)
+            {
+                this.toolStripMenuItem_specDraft.Checked = false;
             }
         }
 
@@ -1505,6 +1581,56 @@ namespace FormsSystemStatsWidget.Forms
 
             // Save persistant settings
             this._persistentSettings.ReasoningBudget = reasoningBudget;
+            this.SavePersistentSettings();
+
+            e.SuppressKeyPress = true;
+            e.Handled = true;
+        }
+
+        private void toolStripTextBox_specDraftNMax_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode != Keys.Enter)
+            {
+                return;
+            }
+
+            string entered = this.toolStripTextBox_specDraftNMax.Text.Trim();
+            if (int.TryParse(entered, out int specDraftNMax) && specDraftNMax > 0)
+            {
+                this.toolStripTextBox_specDraftNMax.Text = specDraftNMax.ToString();
+                this._persistentSettings.SpecDraftNMax = specDraftNMax;
+            }
+            else
+            {
+                _ = MessageBox.Show(this, "Please enter a valid positive integer for spec-draft n-max.", "Invalid Input", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                this.toolStripTextBox_specDraftNMax.Text = this._persistentSettings.SpecDraftNMax.ToString();
+            }
+
+            this.SavePersistentSettings();
+
+            e.SuppressKeyPress = true;
+            e.Handled = true;
+        }
+
+        private void toolStripTextBox_specDraftPMin_KeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode != Keys.Enter)
+            {
+                return;
+            }
+
+            string entered = this.toolStripTextBox_specDraftPMin.Text.Trim();
+            if (float.TryParse(entered, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out float specDraftPMin) && specDraftPMin >= 0 && specDraftPMin <= 1)
+            {
+                this.toolStripTextBox_specDraftPMin.Text = specDraftPMin.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                this._persistentSettings.SpecDraftPMin = specDraftPMin;
+            }
+            else
+            {
+                _ = MessageBox.Show(this, "Please enter a valid number between 0 and 1 for spec-draft p-min.", "Invalid Input", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                this.toolStripTextBox_specDraftPMin.Text = this._persistentSettings.SpecDraftPMin.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            }
+
             this.SavePersistentSettings();
 
             e.SuppressKeyPress = true;

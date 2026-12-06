@@ -62,6 +62,10 @@ namespace FormsSystemStatsWidget.Forms
         public bool KvOffload { get; set; } = false;
         public string KvCacheType { get; set; } = "f16";
         public bool LlamaServerToolCalling { get; set; } = false;
+        public bool LoadMmproj { get; set; } = true;
+        public bool LoadSpecDraft { get; set; } = false;
+        public int SpecDraftNMax { get; set; } = 3;
+        public float SpecDraftPMin { get; set; } = 0.1f;
         public float Temperature { get; set; } = 0.7f;
         public float RepetitionPenalty { get; set; } = 1.1f;
         public float PresencePenalty { get; set; } = 1.0f;

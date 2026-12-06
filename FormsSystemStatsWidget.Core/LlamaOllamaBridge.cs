@@ -1664,19 +1664,76 @@ namespace FormsSystemStatsWidget.Core
 
             // Wenn die ID ein Dateipfad ist (enthält \ oder /), nimm nur den File-Name ohne Extension
             bool looksLikePath = modelId.Contains('\\') || modelId.Contains('/');
-            if (looksLikePath)
+            string name = looksLikePath
+                ? Path.GetFileNameWithoutExtension(Path.GetFileName(modelId))
+                : modelId.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)
+                    ? Path.GetFileNameWithoutExtension(modelId)
+                    : modelId;
+
+            // Multipart-Part-File (z.B. "Qwen4-35B-A3B-UD-IQ1_M 00001-of-00002"):
+            // den Base-Name ohne Part-Token zurückgeben, damit die Modell-ID im
+            // Bridge-Kontext stabil und eindeutig bleibt (llama-server meldet den
+            // Part-Dateinamen, nicht den Base-Namen).
+            string? rootDir = LlamaCppModelLoader.ResolveModelRootDir(modelId);
+            if (rootDir != null)
             {
-                string fileName = Path.GetFileName(modelId);
-                return Path.GetFileNameWithoutExtension(fileName);
+                var model = LlamaCppModelLoader.GetModels().FirstOrDefault(m =>
+                    string.Equals(Path.GetDirectoryName(Path.GetFullPath(m.ModelFilePaths[0])), rootDir, StringComparison.OrdinalIgnoreCase));
+                if (model != null)
+                {
+                    return model.Name;
+                }
             }
 
-            // Wenn die ID bereits eine .gguf-Extension hat, entferne sie
-            if (modelId.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
+            return name;
+        }
+
+        // Test seam for SanitizeModelId (private static)
+        public static string? SanitizeModelIdForTest(string modelId) => SanitizeModelId(modelId);
+
+        /// <summary>
+        /// Returns the llama-server load command (single line, "llama-server -m ... ...")
+        /// for a model, or null if the model cannot be resolved. Multipart models
+        /// get one -m argument per part file; mmproj and spec-draft (MTP/dspark)
+        /// are included when their sub files exist.
+        /// </summary>
+        public static string? GetModelLoadCommand(string modelId, string? mmprojFilePath = null, string? specDraftDir = null, int specDraftNMax = 3, float specDraftPMin = 0.1f)
+        {
+            string? rootDir = LlamaCppModelLoader.ResolveModelRootDir(modelId);
+            if (rootDir == null)
             {
-                return Path.GetFileNameWithoutExtension(modelId);
+                return null;
             }
 
-            return modelId;
+            var weightFiles = LlamaCppModelLoader.GetModelWeightFiles(rootDir);
+            if (weightFiles.Count == 0)
+            {
+                return null;
+            }
+
+            var sb = new StringBuilder();
+            _ = sb.Append("llama-server ");
+            foreach (var weightFile in weightFiles)
+            {
+                _ = sb.Append($"-m \"{weightFile}\" ");
+            }
+            if (mmprojFilePath != null)
+            {
+                _ = sb.Append($"--mmproj \"{mmprojFilePath}\" ");
+            }
+            if (specDraftDir != null)
+            {
+                string? specFile = LlamaCppModelLoader.GetModelWeightFiles(specDraftDir).FirstOrDefault();
+                if (specFile != null)
+                {
+                    bool isMtp = specDraftDir.EndsWith("mtp", StringComparison.OrdinalIgnoreCase);
+                    _ = sb.Append($"--spec-type {(isMtp ? "draft-mtp" : "draft-dspark")} ");
+                    _ = sb.Append($"--spec-draft-model \"{specFile}\" ");
+                    _ = sb.Append($"--spec-draft-n-max {specDraftNMax} ");
+                    _ = sb.Append($"--spec-draft-p-min {specDraftPMin.ToString(CultureInfo.InvariantCulture)} ");
+                }
+            }
+            return sb.ToString().Trim();
         }
 
         private static string FormatParameterSize(long nParams)
@@ -1755,7 +1812,7 @@ namespace FormsSystemStatsWidget.Core
         private static partial Regex ModelSizeModernRegex();
         public static string[] RefreshModels()
         {
-            return LlamaCppModelLoader.GetModelFilePaths();
+            return LlamaCppModelLoader.GetModels().Select(m => m.DisplayName).ToArray();
         }
     }
 

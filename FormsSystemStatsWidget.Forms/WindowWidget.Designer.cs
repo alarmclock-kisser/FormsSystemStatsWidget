@@ -515,7 +515,7 @@
             // 
             // toolStripMenuItem_loadLlamaCppServer
             // 
-            toolStripMenuItem_loadLlamaCppServer.DropDownItems.AddRange(new ToolStripItem[] { toolStripMenuItem_modelsDirectory, toolStripComboBox_ggufModels, toolStripMenuItem_loadMmproj, toolStripMenuItem_contextSize, toolStripMenuItem_batchSize, toolStripMenuItem_splitMode, toolStripMenuItem_tensorSplit, toolStripMenuItem_flashAttention, toolStripMenuItem_gpuLayersCount, toolStripMenuItem_parallelSlots, toolStripMenuItem_noWarmup, toolStripMenuItem_fitMode, KVoffload_ToolStripMenuItem, toolStripMenuItem_kvCacheType, toolStripMenuItem_toolCalls, toolStripMenuItem_additionalArgs, toolStripSeparator3, toolStripMenuItem_temperature, toolStripMenuItem_repetitionPenalty, ToolStripMenuItem_presencePenalty, toolStripMenuItem_reasoningEffort, toolStripMenuItem_thinking, toolStripMenuItem_reasoningBudget, toolStripMenuItem_topP, toolStripMenuItem_minP, toolStripMenuItem_topK });
+            toolStripMenuItem_loadLlamaCppServer.DropDownItems.AddRange(new ToolStripItem[] { toolStripMenuItem_modelsDirectory, toolStripComboBox_ggufModels, toolStripMenuItem_loadMmproj, toolStripMenuItem_specDraft, toolStripMenuItem_contextSize, toolStripMenuItem_batchSize, toolStripMenuItem_splitMode, toolStripMenuItem_tensorSplit, toolStripMenuItem_flashAttention, toolStripMenuItem_gpuLayersCount, toolStripMenuItem_parallelSlots, toolStripMenuItem_noWarmup, toolStripMenuItem_fitMode, KVoffload_ToolStripMenuItem, toolStripMenuItem_kvCacheType, toolStripMenuItem_toolCalls, toolStripMenuItem_additionalArgs, toolStripSeparator3, toolStripMenuItem_temperature, toolStripMenuItem_repetitionPenalty, ToolStripMenuItem_presencePenalty, toolStripMenuItem_reasoningEffort, toolStripMenuItem_thinking, toolStripMenuItem_reasoningBudget, toolStripMenuItem_topP, toolStripMenuItem_minP, toolStripMenuItem_topK });
             toolStripMenuItem_loadLlamaCppServer.Name = "toolStripMenuItem_loadLlamaCppServer";
             toolStripMenuItem_loadLlamaCppServer.Size = new Size(290, 22);
             toolStripMenuItem_loadLlamaCppServer.Text = "⚙ Load Model (llama-server.exe)";
@@ -541,17 +541,54 @@
             toolStripComboBox_ggufModels.Size = new Size(280, 23);
             toolStripComboBox_ggufModels.Text = "Select a GGUF model";
             toolStripComboBox_ggufModels.SelectedIndexChanged += toolStripComboBox_ggufModels_SelectedIndexChanged;
-            // 
+            //
             // toolStripMenuItem_loadMmproj
-            // 
+            //
             toolStripMenuItem_loadMmproj.CheckOnClick = true;
             toolStripMenuItem_loadMmproj.Enabled = false;
             toolStripMenuItem_loadMmproj.Name = "toolStripMenuItem_loadMmproj";
             toolStripMenuItem_loadMmproj.Size = new Size(340, 22);
             toolStripMenuItem_loadMmproj.Text = "No MMPROJ available.";
-            // 
+            //
+            // toolStripMenuItem_specDraft
+            //
+            toolStripMenuItem_specDraft.DropDownItems.AddRange(new ToolStripItem[] { toolStripMenuItem_specDraftNMax, toolStripMenuItem_specDraftPMin });
+            toolStripMenuItem_specDraft.CheckOnClick = true;
+            toolStripMenuItem_specDraft.Enabled = false;
+            toolStripMenuItem_specDraft.Name = "toolStripMenuItem_specDraft";
+            toolStripMenuItem_specDraft.Size = new Size(340, 22);
+            toolStripMenuItem_specDraft.Text = "No Spec-Draft (MTP/dspark) available.";
+            //
+            // toolStripMenuItem_specDraftNMax
+            //
+            toolStripMenuItem_specDraftNMax.DropDownItems.AddRange(new ToolStripItem[] { toolStripTextBox_specDraftNMax });
+            toolStripMenuItem_specDraftNMax.Name = "toolStripMenuItem_specDraftNMax";
+            toolStripMenuItem_specDraftNMax.Size = new Size(240, 22);
+            toolStripMenuItem_specDraftNMax.Text = "Spec-Draft N Max";
+            //
+            // toolStripTextBox_specDraftNMax
+            //
+            toolStripTextBox_specDraftNMax.Name = "toolStripTextBox_specDraftNMax";
+            toolStripTextBox_specDraftNMax.Size = new Size(100, 23);
+            toolStripTextBox_specDraftNMax.Text = "3";
+            toolStripTextBox_specDraftNMax.KeyDown += toolStripTextBox_specDraftNMax_KeyDown;
+            //
+            // toolStripMenuItem_specDraftPMin
+            //
+            toolStripMenuItem_specDraftPMin.DropDownItems.AddRange(new ToolStripItem[] { toolStripTextBox_specDraftPMin });
+            toolStripMenuItem_specDraftPMin.Name = "toolStripMenuItem_specDraftPMin";
+            toolStripMenuItem_specDraftPMin.Size = new Size(240, 22);
+            toolStripMenuItem_specDraftPMin.Text = "Spec-Draft P Min";
+            //
+            // toolStripTextBox_specDraftPMin
+            //
+            toolStripTextBox_specDraftPMin.Name = "toolStripTextBox_specDraftPMin";
+            toolStripTextBox_specDraftPMin.Size = new Size(100, 23);
+            toolStripTextBox_specDraftPMin.Text = "0.1";
+            toolStripTextBox_specDraftPMin.KeyDown += toolStripTextBox_specDraftPMin_KeyDown;
+            //
             // toolStripMenuItem_contextSize
-            // 
+            //
             toolStripMenuItem_contextSize.DropDownItems.AddRange(new ToolStripItem[] { toolStripTextBox_contextSize });
             toolStripMenuItem_contextSize.Name = "toolStripMenuItem_contextSize";
             toolStripMenuItem_contextSize.Size = new Size(340, 22);
@@ -1544,6 +1581,11 @@
         private ToolStripTextBox toolStripTextBox_modelsDirectory;
         private ToolStripComboBox toolStripComboBox_ggufModels;
         private ToolStripMenuItem toolStripMenuItem_loadMmproj;
+        private ToolStripMenuItem toolStripMenuItem_specDraft;
+        private ToolStripMenuItem toolStripMenuItem_specDraftNMax;
+        private ToolStripMenuItem toolStripMenuItem_specDraftPMin;
+        private ToolStripTextBox toolStripTextBox_specDraftNMax;
+        private ToolStripTextBox toolStripTextBox_specDraftPMin;
         private ToolStripMenuItem toolStripMenuItem_contextSize;
         private ToolStripTextBox toolStripTextBox_contextSize;
         private ToolStripMenuItem toolStripMenuItem_batchSize;

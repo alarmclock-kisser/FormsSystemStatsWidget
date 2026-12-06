@@ -642,7 +642,7 @@ namespace FormsSystemStatsWidget.Forms
             this.ApplyDriveSpeedTestSettingTexts();
 
             this.toolStripComboBox_ggufModels.Items.Clear();
-            this.toolStripComboBox_ggufModels.Items.AddRange(LlamaCppModelLoader.ModelFilePaths.Select(path => Path.GetFileNameWithoutExtension(path)).ToArray());
+            this.toolStripComboBox_ggufModels.Items.AddRange(LlamaCppModelLoader.GetModels().Select(model => model.DisplayName).ToArray());
             if (this.toolStripComboBox_ggufModels.Items.Count > 0)
             {
                 this.toolStripComboBox_ggufModels.SelectedIndex = 0;
@@ -775,6 +775,10 @@ namespace FormsSystemStatsWidget.Forms
             this.toolStripTextBox_additionalArgs_KeyDown(this.toolStripTextBox_additionalArgs, new KeyEventArgs(Keys.Enter));
             this.toolStripTextBox_presencePenalty.Text = this._persistentSettings.PresencePenalty.ToString("0.0000", CultureInfo.InvariantCulture);
             this.toolStripComboBox_reasoningEffort.Text = this._persistentSettings.ReasoningEffort;
+            this.toolStripMenuItem_loadMmproj.Checked = this._persistentSettings.LoadMmproj;
+            this.toolStripMenuItem_specDraft.Checked = this._persistentSettings.LoadSpecDraft;
+            this.toolStripTextBox_specDraftNMax.Text = this._persistentSettings.SpecDraftNMax.ToString(CultureInfo.InvariantCulture);
+            this.toolStripTextBox_specDraftPMin.Text = this._persistentSettings.SpecDraftPMin.ToString("0.##", CultureInfo.InvariantCulture);
             this.printGenerationStatsToolStripMenuItem.Checked = this._persistentSettings.PrintGenerationStats;
             this.injectToolCallingRulesToolStripMenuItem.Checked = this._persistentSettings.InjectStrictToolCallingRules;
             this.toolStripTextBox_injectToolCallingRules.Text = this._persistentSettings.StrictToolCallingRulesInjectionPrompt.Trim();
@@ -1648,8 +1652,8 @@ namespace FormsSystemStatsWidget.Forms
         // Init / Update / Fill ctxmenu items etc.
         private void contextMenuStrip_widget_Opening(object sender, System.ComponentModel.CancelEventArgs e)
         {
-            // Refresh Models
-            string[] modelIds = LlamaCppModelLoader.GetModelFilePaths().Select(path => Path.GetFileNameWithoutExtension(path) ?? "").ToArray();
+            // Refresh Models (with multipart hint in the display name)
+            string[] modelIds = LlamaCppModelLoader.GetModels().Select(model => model.DisplayName).ToArray();
             this.toolStripComboBox_ggufModels.Items.Clear();
             this.toolStripComboBox_ggufModels.Items.AddRange(modelIds);
 
