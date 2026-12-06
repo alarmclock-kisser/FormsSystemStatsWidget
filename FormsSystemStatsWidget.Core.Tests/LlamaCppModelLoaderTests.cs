@@ -61,7 +61,7 @@ public sealed class LlamaCppModelLoaderTests : IDisposable
         Assert.IsTrue(model.ModelFilePaths[1].EndsWith("00002-of-00002.gguf"));
         Assert.IsNotNull(model.MmprojFilePath);
         Assert.IsTrue(model.MmprojFilePath!.EndsWith("mmproj-F16.gguf"));
-        Assert.AreEqual("Qwen4-35B-A3B-UD-IQ1_M [Multipart (00001-of-00002)]", model.DisplayName);
+        Assert.AreEqual("Qwen4-35B-A3B-UD-IQ1_M (multipart)", model.DisplayName);
     }
 
     [TestMethod]
@@ -240,5 +240,97 @@ public sealed class LlamaCppModelLoaderTests : IDisposable
         string? name = LlamaOllamaBridge.SanitizeModelIdForTest(partPath);
 
         Assert.AreEqual("Qwen4-35B-A3B-UD-IQ1_M", name);
+    }
+
+    [TestMethod]
+    public void Multipart_WithMmprojAndDsparkInMtpFolder_ResolvesAndBuildsCorrectCommand()
+    {
+        string root = Path.Combine(_modelsDir, "Qwen4-35B-A3B-UD-IQ1_M");
+        string draftDir = Path.Combine(root, "mtp");
+        Directory.CreateDirectory(draftDir);
+        string first = Path.Combine(root, "Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf");
+        string second = Path.Combine(root, "Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf");
+        string projector = Path.Combine(root, "mmproj-F16.gguf");
+        string draft = Path.Combine(draftDir, "Qwen4-dspark.gguf");
+        File.WriteAllBytes(first, []);
+        File.WriteAllBytes(second, []);
+        File.WriteAllBytes(projector, []);
+        File.WriteAllBytes(draft, []);
+
+        var model = LlamaCppModelLoader.GetModels().Single();
+        Assert.AreEqual("Qwen4-35B-A3B-UD-IQ1_M (multipart)", model.DisplayName);
+        Assert.AreEqual(model.Name, LlamaCppModelLoader.GetModel(model.DisplayName)?.Name);
+        Assert.AreEqual(model.Name, LlamaCppModelLoader.GetModel(root)?.Name);
+        Assert.AreEqual(root, LlamaCppModelLoader.ResolveModelRootDir(root));
+        Assert.AreEqual(projector, LlamaCppModelLoader.GetModelMmprojFilePath(root));
+        Assert.AreEqual(projector, model.MmprojFilePath);
+        Assert.AreEqual(draft, model.DraftModelFilePath);
+        Assert.AreEqual("draft-dspark", model.DraftSpecType);
+        CollectionAssert.AreEqual(new[] { first, second }, model.ModelFilePaths.ToArray());
+
+        string? command = LlamaOllamaBridge.GetModelLoadCommand(model.DisplayName, projector, draftDir, 3, 0.1f);
+        Assert.IsNotNull(command);
+        StringAssert.Contains(command, $"-m \"{first}\"");
+        Assert.IsFalse(command.Contains(second));
+        StringAssert.Contains(command, $"--mmproj \"{projector}\"");
+        StringAssert.Contains(command, $"--spec-type draft-dspark --spec-draft-model \"{draft}\"");
+        StringAssert.Contains(command, "--spec-draft-n-max 3 --spec-draft-p-min 0.1");
+        string? withoutOptionalFiles = LlamaOllamaBridge.GetModelLoadCommand(model.DisplayName);
+        Assert.IsNotNull(withoutOptionalFiles);
+        Assert.IsFalse(withoutOptionalFiles.Contains("--mmproj"));
+        Assert.IsFalse(withoutOptionalFiles.Contains("--spec-type"));
+    }
+
+    [TestMethod]
+    public void IncompleteMultipart_IsNotSentToServer()
+    {
+        string root = Path.Combine(_modelsDir, "incomplete");
+        Directory.CreateDirectory(root);
+        File.WriteAllBytes(Path.Combine(root, "model-00001-of-00002.gguf"), []);
+        var model = LlamaCppModelLoader.GetModels().Single();
+        StringAssert.Contains(LlamaCppModelLoader.GetModelLoadError(model)!, "missing");
+        Assert.IsNull(LlamaOllamaBridge.GetModelLoadCommand(model.DisplayName));
+    }
+
+    [TestMethod]
+    public void NonstandardMultipart_IsDetectedButCannotBeAutomaticallyLoadedByLlamaCpp()
+    {
+        string root = Path.Combine(_modelsDir, "custom");
+        Directory.CreateDirectory(root);
+        File.WriteAllBytes(Path.Combine(root, "model-part0001-0002.gguf"), []);
+        File.WriteAllBytes(Path.Combine(root, "model-part0002-0002.gguf"), []);
+        var model = LlamaCppModelLoader.GetModels().Single();
+        Assert.IsTrue(model.IsMultipart);
+        StringAssert.Contains(LlamaCppModelLoader.GetModelLoadError(model)!, "naming scheme");
+        Assert.IsNull(LlamaOllamaBridge.GetModelLoadCommand(model.DisplayName));
+    }
+
+    [TestMethod]
+    public void MtpDraft_IsRecognizedByFileNameInArbitrarySubfolder()
+    {
+        string root = Path.Combine(_modelsDir, "model");
+        string subdir = Path.Combine(root, "drafts");
+        Directory.CreateDirectory(subdir);
+        File.WriteAllBytes(Path.Combine(root, "model.gguf"), []);
+        string draft = Path.Combine(subdir, "model-mtp.gguf");
+        File.WriteAllBytes(draft, []);
+        var model = LlamaCppModelLoader.GetModels().Single();
+        Assert.AreEqual(draft, model.DraftModelFilePath);
+        Assert.AreEqual("draft-mtp", model.DraftSpecType);
+        StringAssert.Contains(LlamaOllamaBridge.GetModelLoadCommand(model.DisplayName, specDraftDir: subdir)!, "--spec-type draft-mtp");
+    }
+
+    [TestMethod]
+    public void MmprojInDirectoryName_DoesNotMarkAllWeightsAsProjectors()
+    {
+        string root = Path.Combine(_modelsDir, "mmproj-example");
+        Directory.CreateDirectory(root);
+        string weight = Path.Combine(root, "model.gguf");
+        string projector = Path.Combine(root, "mmproj.gguf");
+        File.WriteAllBytes(weight, []);
+        File.WriteAllBytes(projector, []);
+        var model = LlamaCppModelLoader.GetModels().Single();
+        Assert.AreEqual(weight, model.ModelFilePaths.Single());
+        Assert.AreEqual(projector, model.MmprojFilePath);
     }
 }

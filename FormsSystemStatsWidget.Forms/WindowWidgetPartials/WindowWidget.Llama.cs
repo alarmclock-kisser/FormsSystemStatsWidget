@@ -294,9 +294,7 @@ namespace FormsSystemStatsWidget.Forms
                 {
                     LlamaCppModelLoader.GgufModelsDirectory = Path.GetFullPath(path);
 
-                    string[] modelIds = LlamaCppModelLoader.GetModels().Select(model => model.DisplayName).ToArray();
-                    this.toolStripComboBox_ggufModels.Items.Clear();
-                    this.toolStripComboBox_ggufModels.Items.AddRange(modelIds);
+                    this.RefreshGgufModels();
                 }
                 else
                 {
@@ -322,45 +320,35 @@ namespace FormsSystemStatsWidget.Forms
                 return;
             }
 
-            if (!File.Exists(selectedModel))
+            var selectedModelEntry = LlamaCppModelLoader.GetModel(selectedModel);
+            if (selectedModelEntry == null)
             {
-                // Try to find the model file name with or without extension in the specified models directory
-                var selectedModelEntry = LlamaCppModelLoader.GetModels().FirstOrDefault(path => path.DisplayName.Contains(selectedModel, StringComparison.OrdinalIgnoreCase));
-                selectedModel = selectedModelEntry?.ModelFilePaths.FirstOrDefault()
-                    ?? LlamaCppModelLoader.GetModelWeightFiles(LlamaCppModelLoader.ResolveModelRootDir(selectedModel) ?? string.Empty).FirstOrDefault()
-                    ?? string.Empty;
-                if (string.IsNullOrEmpty(selectedModel) || !File.Exists(selectedModel))
-                {
-                    _ = MessageBox.Show(this, $"The selected model file does not exist:\n{selectedModel}", "Model File Not Found", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    return;
-                }
+                _ = MessageBox.Show(this, $"The selected model could not be found:\n{selectedModel}", "Model File Not Found", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
             }
+            string? loadError = LlamaCppModelLoader.GetModelLoadError(selectedModelEntry);
+            if (loadError != null)
+            {
+                _ = MessageBox.Show(this, loadError, "Cannot Load Model", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            selectedModel = selectedModelEntry.ModelFilePaths[0];
 
-            string modelRootDir = Path.GetDirectoryName(Path.GetFullPath(selectedModel)) ?? string.Empty;
-            List<string> modelWeightFiles = LlamaCppModelLoader.GetModelWeightFiles(modelRootDir);
+            if ((this.toolStripMenuItem_loadMmproj.Checked && selectedModelEntry.MmprojFilePath == null) ||
+                (this.toolStripMenuItem_specDraft.Checked && selectedModelEntry.DraftModelFilePath == null))
+            {
+                _ = MessageBox.Show(this, "The selected MMProj or draft file is no longer available. Refresh the model list and try again.", "Cannot Load Model", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
 
             // Persist the mmproj / spec-draft toggles
             this._persistentSettings.LoadMmproj = this.toolStripMenuItem_loadMmproj.Checked;
             this._persistentSettings.LoadSpecDraft = this.toolStripMenuItem_specDraft.Checked;
             this.SavePersistentSettings();
 
-            string? mmprojFilePath = this.toolStripMenuItem_loadMmproj.Checked ? LlamaCppModelLoader.GetModelMmprojFilePath(modelRootDir) : null;
-
-            // Speculative decoding: MTP or dspark sub dir in the model root dir
-            string? mtpDir = LlamaCppModelLoader.GetModel(modelRootDir)?.MtpDir;
-            string? dSparkDir = LlamaCppModelLoader.GetModel(modelRootDir)?.DSparkDir;
-            bool specDraftEnabled = this.toolStripMenuItem_specDraft.Checked && (mtpDir != null || dSparkDir != null);
-            string? specDraftModelFile = null;
-            if (specDraftEnabled)
-            {
-                specDraftModelFile = mtpDir != null
-                    ? LlamaCppModelLoader.GetModelWeightFiles(mtpDir).FirstOrDefault()
-                    : LlamaCppModelLoader.GetModelWeightFiles(dSparkDir!).FirstOrDefault();
-                if (string.IsNullOrEmpty(specDraftModelFile) || !File.Exists(specDraftModelFile))
-                {
-                    specDraftModelFile = null;
-                }
-            }
+            string? mmprojFilePath = this.toolStripMenuItem_loadMmproj.Checked ? selectedModelEntry.MmprojFilePath : null;
+            string? specDraftDir = this.toolStripMenuItem_specDraft.Checked && selectedModelEntry.DraftModelFilePath != null
+                ? Path.GetDirectoryName(selectedModelEntry.DraftModelFilePath) : null;
             int specDraftNMax = int.TryParse(this.toolStripTextBox_specDraftNMax.Text.Trim(), out int parsedNMax) && parsedNMax > 0 ? parsedNMax : 3;
             float specDraftPMin = float.TryParse(this.toolStripTextBox_specDraftPMin.Text.Trim(), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out float parsedPMin) ? parsedPMin : 0.1f;
 
@@ -391,24 +379,13 @@ namespace FormsSystemStatsWidget.Forms
             this.SavePersistentSettings();
 
             // Aggregate CMD call (Single Line)
-            var sb = new StringBuilder();
-            _ = sb.Append($"llama-server ");
-            // Multipart models: one -m argument per part file, in part order
-            foreach (var weightFile in modelWeightFiles)
+            string? modelCommand = LlamaOllamaBridge.GetModelLoadCommand(selectedModel, mmprojFilePath, specDraftDir, specDraftNMax, specDraftPMin);
+            if (modelCommand == null)
             {
-                _ = sb.Append($"-m \"{weightFile}\" ");
+                _ = MessageBox.Show(this, "The selected model files are no longer available.", "Cannot Load Model", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
             }
-            if (mmprojFilePath != null)
-            {
-                _ = sb.Append($"--mmproj \"{mmprojFilePath}\" ");
-            }
-            if (specDraftEnabled && specDraftModelFile != null)
-            {
-                _ = sb.Append($"--spec-type {(mtpDir != null ? "draft-mtp" : "draft-dspark")} ");
-                _ = sb.Append($"--spec-draft-model \"{specDraftModelFile}\" ");
-                _ = sb.Append($"--spec-draft-n-max {specDraftNMax} ");
-                _ = sb.Append($"--spec-draft-p-min {specDraftPMin.ToString(System.Globalization.CultureInfo.InvariantCulture)} ");
-            }
+            var sb = new StringBuilder(modelCommand + " ");
             _ = sb.Append($"-c {contextSize} ");
             _ = sb.Append($"-b {batchSize} ");
             _ = sb.Append($"-ub {(Math.Max((int) (batchSize / 4), 512))} ");
@@ -1279,6 +1256,49 @@ namespace FormsSystemStatsWidget.Forms
                 : string.Empty;
         }
 
+        private void toolStripMenuItem_loadMmproj_Click(object? sender, EventArgs e)
+        {
+            this._persistentSettings.LoadMmproj = this.toolStripMenuItem_loadMmproj.Checked;
+            this.SavePersistentSettings();
+        }
+
+        private void toolStripMenuItem_specDraft_Click(object? sender, EventArgs e)
+        {
+            this._persistentSettings.LoadSpecDraft = this.toolStripMenuItem_specDraft.Checked;
+            this.SavePersistentSettings();
+        }
+
+        private void RefreshGgufModels()
+        {
+            string? previous = this.toolStripComboBox_ggufModels.SelectedItem as string;
+            bool mmprojChecked = this.toolStripMenuItem_loadMmproj.Checked;
+            bool draftChecked = this.toolStripMenuItem_specDraft.Checked;
+            bool hadMmproj = this.toolStripMenuItem_loadMmproj.Enabled;
+            bool hadDraft = this.toolStripMenuItem_specDraft.Enabled;
+            string[] models = LlamaCppModelLoader.GetModels().Select(m => m.DisplayName).ToArray();
+            this.toolStripComboBox_ggufModels.Items.Clear();
+            this.toolStripComboBox_ggufModels.Items.AddRange(models);
+            int index = previous == null ? -1 : Array.FindIndex(models, m => string.Equals(m, previous, StringComparison.OrdinalIgnoreCase));
+            if (index >= 0 || models.Length > 0)
+            {
+                this.toolStripComboBox_ggufModels.SelectedIndex = index >= 0 ? index : 0;
+                if (index >= 0)
+                {
+                    if (hadMmproj) this.toolStripMenuItem_loadMmproj.Checked = this.toolStripMenuItem_loadMmproj.Enabled && mmprojChecked;
+                    if (hadDraft) this.toolStripMenuItem_specDraft.Checked = this.toolStripMenuItem_specDraft.Enabled && draftChecked;
+                }
+            }
+            else
+            {
+                this.toolStripMenuItem_loadMmproj.Enabled = false;
+                this.toolStripMenuItem_loadMmproj.Checked = false;
+                this.toolStripMenuItem_loadMmproj.Text = "No MMProj available.";
+                this.toolStripMenuItem_specDraft.Enabled = false;
+                this.toolStripMenuItem_specDraft.Checked = false;
+                this.toolStripMenuItem_specDraft.Text = "No Spec-Draft (MTP/dspark) available.";
+            }
+        }
+
         private void toolStripComboBox_ggufModels_SelectedIndexChanged(object sender, EventArgs e)
         {
             string? selectedModel = this.toolStripComboBox_ggufModels.SelectedItem as string;
@@ -1287,11 +1307,8 @@ namespace FormsSystemStatsWidget.Forms
                 return;
             }
 
-            // Resolve the model root dir from the selected display name
-            string? modelRootDir = LlamaCppModelLoader.ResolveModelRootDir(selectedModel);
-            var model = modelRootDir != null ? LlamaCppModelLoader.GetModel(modelRootDir) : null;
-
-            string? mmprojPath = modelRootDir != null ? LlamaCppModelLoader.GetModelMmprojFilePath(modelRootDir) : null;
+            var model = LlamaCppModelLoader.GetModel(selectedModel);
+            string? mmprojPath = model?.MmprojFilePath;
             this.toolStripMenuItem_loadMmproj.Enabled = mmprojPath != null;
             if (!this.toolStripMenuItem_loadMmproj.Enabled || mmprojPath == null)
             {
@@ -1307,11 +1324,11 @@ namespace FormsSystemStatsWidget.Forms
 
             // Spec-draft (MTP / dspark) sub dir detection
             string specLabel = "No Spec-Draft (MTP/dspark) available.";
-            bool specAvailable = model != null && (model.MtpDir != null || model.DSparkDir != null);
+            bool specAvailable = model?.DraftModelFilePath != null;
             if (specAvailable)
             {
-                string kind = model!.MtpDir != null ? "MTP" : "dspark";
-                float specSizeMb = LlamaCppModelLoader.GetModelWeightFiles(model!.MtpDir ?? model.DSparkDir!).Sum(f => new FileInfo(f).Length) / 1_048_576f;
+                string kind = model!.DraftSpecType == "draft-dspark" ? "dspark" : "MTP";
+                float specSizeMb = new FileInfo(model.DraftModelFilePath!).Length / 1_048_576f;
                 specLabel = $"Try load Spec-Draft ({kind}) (+ {specSizeMb:F2} MB)";
             }
             this.toolStripMenuItem_specDraft.Enabled = specAvailable;
@@ -1319,6 +1336,10 @@ namespace FormsSystemStatsWidget.Forms
             if (!specAvailable)
             {
                 this.toolStripMenuItem_specDraft.Checked = false;
+            }
+            else
+            {
+                this.toolStripMenuItem_specDraft.Checked = this._persistentSettings.LoadSpecDraft;
             }
         }
 

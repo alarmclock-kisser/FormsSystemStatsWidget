@@ -11,11 +11,13 @@ namespace FormsSystemStatsWidget.Core
         public string Name { get; init; } = string.Empty;
         public string MultipartTag { get; init; } = string.Empty;
         public bool IsMultipart => !string.IsNullOrEmpty(MultipartTag);
-        public string DisplayName => IsMultipart ? $"{Name} [Multipart ({MultipartTag})]" : Name;
+        public string DisplayName => IsMultipart ? $"{Name} (multipart)" : Name;
         public IReadOnlyList<string> ModelFilePaths { get; init; } = Array.Empty<string>();
         public string? MmprojFilePath { get; init; }
         public string? MtpDir { get; init; }
         public string? DSparkDir { get; init; }
+        public string? DraftModelFilePath { get; init; }
+        public string? DraftSpecType { get; init; }
         public long TotalSizeBytes { get; init; }
         public DateTime CreatedUtc { get; init; }
     }
@@ -115,7 +117,7 @@ namespace FormsSystemStatsWidget.Core
                 string? mmprojFile = null;
                 foreach (var file in ggufFiles)
                 {
-                    if (MmprojRegex().IsMatch(file))
+                    if (MmprojRegex().IsMatch(Path.GetFileName(file)))
                     {
                         mmprojFile = file;
                     }
@@ -145,7 +147,18 @@ namespace FormsSystemStatsWidget.Core
             return models;
         }
 
-        public static LlamaModel? GetModel(string modelName) => GetModels().FirstOrDefault(m => m.Name == modelName);
+        public static LlamaModel? GetModel(string modelName)
+        {
+            if (string.IsNullOrWhiteSpace(modelName)) return null;
+            string id = modelName.Trim();
+            return GetModels().FirstOrDefault(m =>
+                string.Equals(m.Name, id, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(m.DisplayName, id, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(Path.GetDirectoryName(m.ModelFilePaths[0]), id.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), StringComparison.OrdinalIgnoreCase) ||
+                m.ModelFilePaths.Any(p => string.Equals(p, id, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(Path.GetFileName(p), id, StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(Path.GetFileNameWithoutExtension(p), id, StringComparison.OrdinalIgnoreCase)));
+        }
 
         // Test seam
         internal static (string? BaseName, List<string> OrderedParts) GroupMultipartFilesForTest(List<string> weightFiles) => GroupMultipartFiles(weightFiles);
@@ -159,7 +172,7 @@ namespace FormsSystemStatsWidget.Core
             var weightFiles = new List<string>();
             foreach (var file in Directory.GetFiles(modelRootDir, "*.gguf"))
             {
-                if (!MmprojRegex().IsMatch(file))
+                if (!MmprojRegex().IsMatch(Path.GetFileName(file)))
                 {
                     weightFiles.Add(file);
                 }
@@ -171,7 +184,7 @@ namespace FormsSystemStatsWidget.Core
             }
 
             var (baseName, parts) = GroupMultipartFiles(weightFiles);
-            if (parts.Count > 1)
+            if (baseName != null && parts.Count > 1)
             {
                 return parts;
             }
@@ -188,7 +201,7 @@ namespace FormsSystemStatsWidget.Core
                 return null;
             }
 
-            var mmprojFiles = Directory.GetFiles(rootDir, "*.gguf").Where(f => MmprojRegex().IsMatch(f)).ToList();
+            var mmprojFiles = Directory.GetFiles(rootDir, "*.gguf").Where(f => MmprojRegex().IsMatch(Path.GetFileName(f))).ToList();
             if (mmprojFiles.Count == 0)
             {
                 Logger.Log($"[ModelLoader] No mmproj file in '{rootDir}'.");
@@ -198,6 +211,29 @@ namespace FormsSystemStatsWidget.Core
             var selected = mmprojFiles.OrderByDescending(f => new FileInfo(f).Length).First();
             Logger.Log($"[ModelLoader] Found mmproj file: {selected}");
             return selected;
+        }
+
+        /// <summary>Validate the split filenames llama.cpp discovers automatically from -m.</summary>
+        public static string? GetModelLoadError(LlamaModel model)
+        {
+            if (model.ModelFilePaths.Count == 0) return "No model weights were found.";
+            string first = model.ModelFilePaths[0];
+            var split = Regex.Match(Path.GetFileName(first), @"^(?<prefix>.+)-(?<part>\d{5})-of-(?<total>\d{5})\.gguf$", RegexOptions.IgnoreCase);
+            if (!split.Success)
+            {
+                return model.IsMultipart
+                    ? "This multipart naming scheme was detected, but llama-server cannot automatically load it. Use llama.cpp's standard -00001-of-00002 split filenames."
+                    : null;
+            }
+            int total = int.Parse(split.Groups["total"].Value);
+            int part = int.Parse(split.Groups["part"].Value);
+            if (part != 1 || total < 1) return "The first GGUF split is missing or has an invalid split number.";
+            for (int i = 1; i <= total; i++)
+            {
+                string path = Path.Combine(Path.GetDirectoryName(first)!, $"{split.Groups["prefix"].Value}-{i:D5}-of-{total:D5}.gguf");
+                if (!File.Exists(path)) return $"A required GGUF split is missing: {path}";
+            }
+            return null;
         }
 
         /// <summary>
@@ -213,6 +249,11 @@ namespace FormsSystemStatsWidget.Core
             }
 
             string id = modelIdOrPartPath.Trim();
+
+            if (Directory.Exists(id))
+            {
+                return Path.GetFullPath(id);
+            }
 
             // 1) A full path to an existing file (e.g. a part file from /v1/models)
             if (id.Contains('\\') || id.Contains('/'))
@@ -240,7 +281,7 @@ namespace FormsSystemStatsWidget.Core
                 plainName = id[..bracketIndex];
             }
 
-            var model = GetModels().FirstOrDefault(m => m.Name == plainName);
+            var model = GetModel(plainName);
             if (model != null)
             {
                 return Path.GetDirectoryName(Path.GetFullPath(model.ModelFilePaths[0]));
@@ -269,6 +310,8 @@ namespace FormsSystemStatsWidget.Core
         {
             string? mtpDir = null;
             string? dSparkDir = null;
+            string? draftModel = null;
+            string? draftType = null;
             try
             {
                 var subDirs = Directory.GetDirectories(modelRootDir);
@@ -280,6 +323,24 @@ namespace FormsSystemStatsWidget.Core
                     d.EndsWith("dspark", StringComparison.OrdinalIgnoreCase)
                     && Directory.Exists(d)
                     && Directory.GetFiles(d, "*.gguf").Length > 0);
+
+                // The filename is more specific than the directory: a DSpark GGUF
+                // can also live in a directory called "mtp".
+                var candidates = subDirs.SelectMany(d => Directory.GetFiles(d, "*.gguf"))
+                    .Where(f => !MmprojRegex().IsMatch(Path.GetFileName(f)))
+                    .OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToArray();
+                draftModel = candidates.FirstOrDefault(f => Path.GetFileName(f).Contains("dspark", StringComparison.OrdinalIgnoreCase))
+                    ?? candidates.FirstOrDefault(f => Path.GetFileName(f).Contains("mtp", StringComparison.OrdinalIgnoreCase))
+                    ?? candidates.FirstOrDefault(f => string.Equals(Path.GetFileName(Path.GetDirectoryName(f)), "dspark", StringComparison.OrdinalIgnoreCase))
+                    ?? candidates.FirstOrDefault(f => string.Equals(Path.GetFileName(Path.GetDirectoryName(f)), "mtp", StringComparison.OrdinalIgnoreCase));
+                if (draftModel != null)
+                {
+                    string fileName = Path.GetFileName(draftModel);
+                    string folder = Path.GetFileName(Path.GetDirectoryName(draftModel)) ?? string.Empty;
+                    draftType = fileName.Contains("dspark", StringComparison.OrdinalIgnoreCase) ? "draft-dspark"
+                        : fileName.Contains("mtp", StringComparison.OrdinalIgnoreCase) ? "draft-mtp"
+                        : folder.Equals("dspark", StringComparison.OrdinalIgnoreCase) ? "draft-dspark" : "draft-mtp";
+                }
             }
             catch (Exception ex)
             {
@@ -296,6 +357,8 @@ namespace FormsSystemStatsWidget.Core
                     MmprojFilePath = mmprojFile,
                     MtpDir = mtpDir,
                     DSparkDir = dSparkDir,
+                    DraftModelFilePath = draftModel,
+                    DraftSpecType = draftType,
                     TotalSizeBytes = new FileInfo(path).Length,
                     CreatedUtc = new FileInfo(path).CreationTimeUtc
                 };
@@ -315,6 +378,8 @@ namespace FormsSystemStatsWidget.Core
                     MmprojFilePath = mmprojFile,
                     MtpDir = mtpDir,
                     DSparkDir = dSparkDir,
+                    DraftModelFilePath = draftModel,
+                    DraftSpecType = draftType,
                     TotalSizeBytes = parts.Sum(f => new FileInfo(f).Length),
                     CreatedUtc = parts.Select(f => new FileInfo(f).CreationTimeUtc).Max()
                 };
@@ -330,6 +395,8 @@ namespace FormsSystemStatsWidget.Core
                 MmprojFilePath = mmprojFile,
                 MtpDir = mtpDir,
                 DSparkDir = dSparkDir,
+                DraftModelFilePath = draftModel,
+                DraftSpecType = draftType,
                 TotalSizeBytes = new FileInfo(biggest).Length,
                 CreatedUtc = new FileInfo(biggest).CreationTimeUtc
             };

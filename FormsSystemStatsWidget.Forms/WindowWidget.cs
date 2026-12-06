@@ -243,6 +243,10 @@ namespace FormsSystemStatsWidget.Forms
             try { TrafficStats.Init(); }
             catch { }
 
+            if (Directory.Exists(this._persistentSettings.GgufModelDirectory))
+            {
+                LlamaCppModelLoader.GgufModelsDirectory = Path.GetFullPath(this._persistentSettings.GgufModelDirectory);
+            }
             this.InitializeLlamaUiSelections();
             this.InitializeBridgeSamplingSettingsFromUi();
 
@@ -641,12 +645,7 @@ namespace FormsSystemStatsWidget.Forms
             this.PopulateDriveSelections();
             this.ApplyDriveSpeedTestSettingTexts();
 
-            this.toolStripComboBox_ggufModels.Items.Clear();
-            this.toolStripComboBox_ggufModels.Items.AddRange(LlamaCppModelLoader.GetModels().Select(model => model.DisplayName).ToArray());
-            if (this.toolStripComboBox_ggufModels.Items.Count > 0)
-            {
-                this.toolStripComboBox_ggufModels.SelectedIndex = 0;
-            }
+            this.RefreshGgufModels();
 
             this.InitializeSplitModeDefaults();
         }
@@ -775,8 +774,8 @@ namespace FormsSystemStatsWidget.Forms
             this.toolStripTextBox_additionalArgs_KeyDown(this.toolStripTextBox_additionalArgs, new KeyEventArgs(Keys.Enter));
             this.toolStripTextBox_presencePenalty.Text = this._persistentSettings.PresencePenalty.ToString("0.0000", CultureInfo.InvariantCulture);
             this.toolStripComboBox_reasoningEffort.Text = this._persistentSettings.ReasoningEffort;
-            this.toolStripMenuItem_loadMmproj.Checked = this._persistentSettings.LoadMmproj;
-            this.toolStripMenuItem_specDraft.Checked = this._persistentSettings.LoadSpecDraft;
+            this.toolStripMenuItem_loadMmproj.Checked = this.toolStripMenuItem_loadMmproj.Enabled && this._persistentSettings.LoadMmproj;
+            this.toolStripMenuItem_specDraft.Checked = this.toolStripMenuItem_specDraft.Enabled && this._persistentSettings.LoadSpecDraft;
             this.toolStripTextBox_specDraftNMax.Text = this._persistentSettings.SpecDraftNMax.ToString(CultureInfo.InvariantCulture);
             this.toolStripTextBox_specDraftPMin.Text = this._persistentSettings.SpecDraftPMin.ToString("0.##", CultureInfo.InvariantCulture);
             this.printGenerationStatsToolStripMenuItem.Checked = this._persistentSettings.PrintGenerationStats;
@@ -1653,9 +1652,7 @@ namespace FormsSystemStatsWidget.Forms
         private void contextMenuStrip_widget_Opening(object sender, System.ComponentModel.CancelEventArgs e)
         {
             // Refresh Models (with multipart hint in the display name)
-            string[] modelIds = LlamaCppModelLoader.GetModels().Select(model => model.DisplayName).ToArray();
-            this.toolStripComboBox_ggufModels.Items.Clear();
-            this.toolStripComboBox_ggufModels.Items.AddRange(modelIds);
+            this.RefreshGgufModels();
 
             // Get llama-server.exe Processes running
             var processes = WidgetStatics.GetLlamaServerProcesses();

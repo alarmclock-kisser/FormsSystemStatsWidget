@@ -554,6 +554,7 @@
             toolStripMenuItem_loadMmproj.Name = "toolStripMenuItem_loadMmproj";
             toolStripMenuItem_loadMmproj.Size = new Size(340, 22);
             toolStripMenuItem_loadMmproj.Text = "No MMPROJ available.";
+            toolStripMenuItem_loadMmproj.Click += toolStripMenuItem_loadMmproj_Click;
             //
             // toolStripMenuItem_specDraft
             //
@@ -563,6 +564,7 @@
             toolStripMenuItem_specDraft.Name = "toolStripMenuItem_specDraft";
             toolStripMenuItem_specDraft.Size = new Size(340, 22);
             toolStripMenuItem_specDraft.Text = "No Spec-Draft (MTP/dspark) available.";
+            toolStripMenuItem_specDraft.Click += toolStripMenuItem_specDraft_Click;
             //
             // toolStripMenuItem_specDraftNMax
             //

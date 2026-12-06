@@ -1694,44 +1694,32 @@ namespace FormsSystemStatsWidget.Core
         /// <summary>
         /// Returns the llama-server load command (single line, "llama-server -m ... ...")
         /// for a model, or null if the model cannot be resolved. Multipart models
-        /// get one -m argument per part file; mmproj and spec-draft (MTP/dspark)
-        /// are included when their sub files exist.
+        /// pass the first part to -m, letting llama.cpp load the remaining splits.
+        /// The optional draft directory must match the discovered draft file.
         /// </summary>
         public static string? GetModelLoadCommand(string modelId, string? mmprojFilePath = null, string? specDraftDir = null, int specDraftNMax = 3, float specDraftPMin = 0.1f)
         {
-            string? rootDir = LlamaCppModelLoader.ResolveModelRootDir(modelId);
-            if (rootDir == null)
-            {
-                return null;
-            }
-
-            var weightFiles = LlamaCppModelLoader.GetModelWeightFiles(rootDir);
-            if (weightFiles.Count == 0)
+            var model = LlamaCppModelLoader.GetModel(modelId);
+            if (model == null || LlamaCppModelLoader.GetModelLoadError(model) != null)
             {
                 return null;
             }
 
             var sb = new StringBuilder();
             _ = sb.Append("llama-server ");
-            foreach (var weightFile in weightFiles)
-            {
-                _ = sb.Append($"-m \"{weightFile}\" ");
-            }
+            _ = sb.Append($"-m \"{model.ModelFilePaths[0]}\" ");
             if (mmprojFilePath != null)
             {
                 _ = sb.Append($"--mmproj \"{mmprojFilePath}\" ");
             }
-            if (specDraftDir != null)
+            if (specDraftDir != null && model.DraftModelFilePath != null && model.DraftSpecType != null &&
+                string.Equals(Path.GetFullPath(specDraftDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                    Path.GetDirectoryName(Path.GetFullPath(model.DraftModelFilePath)), StringComparison.OrdinalIgnoreCase))
             {
-                string? specFile = LlamaCppModelLoader.GetModelWeightFiles(specDraftDir).FirstOrDefault();
-                if (specFile != null)
-                {
-                    bool isMtp = specDraftDir.EndsWith("mtp", StringComparison.OrdinalIgnoreCase);
-                    _ = sb.Append($"--spec-type {(isMtp ? "draft-mtp" : "draft-dspark")} ");
-                    _ = sb.Append($"--spec-draft-model \"{specFile}\" ");
-                    _ = sb.Append($"--spec-draft-n-max {specDraftNMax} ");
-                    _ = sb.Append($"--spec-draft-p-min {specDraftPMin.ToString(CultureInfo.InvariantCulture)} ");
-                }
+                _ = sb.Append($"--spec-type {model.DraftSpecType} ");
+                _ = sb.Append($"--spec-draft-model \"{model.DraftModelFilePath}\" ");
+                _ = sb.Append($"--spec-draft-n-max {specDraftNMax} ");
+                _ = sb.Append($"--spec-draft-p-min {specDraftPMin.ToString(CultureInfo.InvariantCulture)} ");
             }
             return sb.ToString().Trim();
         }
