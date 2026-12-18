@@ -97,6 +97,16 @@ namespace FormsSystemStatsWidget.Forms
         // (d)+(f) Zustand um den FormBorderStyle-Wechsel herum: Handle-Recreate
         // verwirft Layered-Attributes (Opacity!), Min/Max-Flags und ExStyle.
         private FormBorderStyle? _savedFormBorderStyle;
+
+        // (c) Drag-anywhere über Kind-Controls (pictureBox_cpu, Ladebalken):
+        // Ein IMessageFilter im Application-Message-Loop sieht JEDE Nachricht
+        // VOR der Disposition. WM_LBUTTONDOWN, dessen HWND ein Kind des Widgets
+        // ist, wird auf das Formular-HWND als WM_NCLBUTTONDOWN/HTCAPTION
+        // umgebogen — Windows' Move-Loop zieht dann das Top-Level-Fenster.
+        // (Der alte Control.MouseDown-Ansatz greift nicht: im HTCAPTION-Modus
+        // fängt die Form-WndProc den Treffer per WM_NCHITTEST ab, bevor das
+        // Kind-WndProc den Klick je sieht.)
+        private IMessageFilter? _childDragMessageFilter;
         private bool _maximizeBoxSaved;
         private bool _minimizeBoxSaved;
         private int _keepMenuOpenDepth;
@@ -948,6 +958,15 @@ namespace FormsSystemStatsWidget.Forms
             base.OnFormClosing(e);
         }
 
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            // Der Message-Filter referenziert das Widget über Handle-Umwege;
+            // beim (Re-)Destroy alte Instanz verwerfen, OnHandleCreated
+            // installiert sie ggf. neu.
+            this.RemoveChildDragMessageFilter();
+            base.OnHandleDestroyed(e);
+        }
+
         private bool ShouldBlockClose(FormClosingEventArgs e)
         {
             return e.CloseReason != CloseReason.WindowsShutDown && !this._explicitWidgetCloseRequested;
@@ -960,6 +979,7 @@ namespace FormsSystemStatsWidget.Forms
             this.StopCloudIpSync();
             this.StopRemoteHosting();
             this.UninstallClickThroughModifierHook();
+            this.RemoveChildDragMessageFilter();
             Logger.MessageLogged -= this.HandleLoggerMessageLogged;
 
             if (this._debugConsoleForm != null)
@@ -1011,6 +1031,11 @@ namespace FormsSystemStatsWidget.Forms
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+
+            // (c) Drag-anywhere-Filter (re-)installieren: der Filter hängt am
+            // Application-Message-Loop, braucht aber das (ggf. recreatete)
+            // Fenster-HWND — also bei jedem Handle-Wechsel frisch verdrahten.
+            this.InstallChildDragMessageFilter();
 
             // (f) Der FixedToolWindow→None→FixedToolWindow-Wechsel recreatet den
             // Handle, und WinForms setzt beim Recreate die System-Defaults für
@@ -1254,31 +1279,95 @@ namespace FormsSystemStatsWidget.Forms
             // (Rechts-Klick => ContextMenuStrip bleibt unangetastet.)
             this.MouseDown += this.WidgetMouseDownDragAnywhere;
 
-            // (c) Drag-anywhere auch von Kind-Controls aus: Die Form-WndProc
-            // sieht WM_NCHITTEST nur für Treffer auf der eigenen Fensterfläche;
-            // Kind-Controls (pictureBox_cpu, Ladebalken, Labels) fangen den
-            // Links-Klick als HTCLIENT ab. Forward deshalb den Links-MouseDown
-            // aufs Kind-Handle als WM_NCLBUTTONDOWN/HTCAPTION — Windows'
-            // Move-Loop zieht dann das Top-Level-Fenster mit.
-            this.WireChildControlsDragAnywhere();
+            // (c) Drag-anywhere auch von Kind-Controls aus (pictureBox_cpu,
+            // Ladebalken, Labels): Kind-Controls fangen den Links-Klick in ihrer
+            // eigenen WndProc ab, und die Form-WndProc sieht WM_NCHITTEST nur für
+            // Treffer auf der eigenen Fensterfläche. Ein IMessageFilter im
+            // Application-Message-Loop fängt WM_LBUTTONDOWN VOR der Disposition
+            // ab und biegt es auf das Formular-HWND als
+            // WM_NCLBUTTONDOWN/HTCAPTION um — Windows' Move-Loop zieht dann das
+            // Top-Level-Fenster in Echtzeit mit.
+            this.InstallChildDragMessageFilter();
         }
 
-        private void WireChildControlsDragAnywhere()
+        private void InstallChildDragMessageFilter()
         {
-            foreach (Control child in this.Controls)
+            if (this._childDragMessageFilter == null)
             {
-                child.MouseDown += this.ChildControlMouseDownDragAnywhere;
+                this._childDragMessageFilter = new ChildControlDragMessageFilter(this);
+                Application.AddMessageFilter(this._childDragMessageFilter);
             }
         }
 
-        private void ChildControlMouseDownDragAnywhere(object? sender, MouseEventArgs e)
+        private void RemoveChildDragMessageFilter()
         {
-            if (e.Button == MouseButtons.Left
-                && this.IsDragAnywhereEnabled
-                && sender is Control child
-                && child.IsHandleCreated)
+            if (this._childDragMessageFilter != null)
             {
-                _ = SendMessage(child.Handle, WM_NCLBUTTONDOWN, (IntPtr) HTCAPTION, IntPtr.Zero);
+                Application.RemoveMessageFilter(this._childDragMessageFilter);
+                this._childDragMessageFilter = null;
+            }
+        }
+
+        /// <summary>
+        /// (c) IMessageFilter: WM_LBUTTONDOWN, dessen Ziel-HWND ein Kind-Control
+        /// des Widgets ist, wird VOR der Disposition auf das Formular-HWND als
+        /// WM_NCLBUTTONDOWN/HTCAPTION umgebogen. Der Filter lebt im
+        /// Application-Message-Loop und sieht damit JEDE Nachricht — auch die,
+        /// die das Kind-WndProc sonst als HTCLIENT verschluckt hätte.
+        /// </summary>
+        private sealed class ChildControlDragMessageFilter : IMessageFilter
+        {
+            private const int WM_LBUTTONDOWN = 0x0201;
+            private const int WM_LBUTTONUP = 0x0202;
+            private const int WM_NCLBUTTONUP = 0x00A3;
+            private const int WM_MOUSEMOVE = 0x0200;
+
+            private readonly WindowWidget _owner;
+
+            internal ChildControlDragMessageFilter(WindowWidget owner)
+            {
+                _owner = owner;
+            }
+
+            public bool PreFilterMessage(ref Message m)
+            {
+                WindowWidget owner = _owner;
+                if (m.Msg != WM_LBUTTONDOWN
+                    || !owner.IsDragAnywhereEnabled
+                    || owner.IsDisposed
+                    || owner.Disposing
+                    || !owner.IsHandleCreated)
+                {
+                    return false;
+                }
+
+                // Ziel-HWND ermitteln: Ist es ein (unmittelbares) Kind des Widgets?
+                IntPtr target = m.HWnd;
+                if (target == IntPtr.Zero || target == owner.Handle)
+                {
+                    return false;
+                }
+
+                bool isDirectChild = false;
+                foreach (Control child in owner.Controls)
+                {
+                    if (child.IsHandleCreated && child.Handle == target)
+                    {
+                        isDirectChild = true;
+                        break;
+                    }
+                }
+
+                if (!isDirectChild)
+                {
+                    return false;
+                }
+
+                // Drag-Start auf dem Kind-Handle => Move-Loop des Top-Level-
+                // Fensters. lParam (Screen-Coords) unverändert durchreichen;
+                // das Up/Move des Loops kommt per Capture vom System selbst.
+                _ = SendMessage(owner.Handle, WM_NCLBUTTONDOWN, (IntPtr) HTCAPTION, m.LParam);
+                return true;
             }
         }
 
