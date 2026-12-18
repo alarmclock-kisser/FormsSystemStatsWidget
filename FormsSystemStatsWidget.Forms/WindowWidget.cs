@@ -57,12 +57,30 @@ namespace FormsSystemStatsWidget.Forms
         private const int WS_EX_TRANSPARENT = 0x00000020;
         private const int WS_EX_TOOLWINDOW = 0x00000080;
         private const int WM_NCHITTEST = 0x0084;
+        private const int WM_NCLBUTTONDOWN = 0x00A2;
         private const int HTCAPTION = 0x02;
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
         private const int VK_CONTROL = 0x11;
         private const int VK_MENU = 0x12;
         private const int VK_SHIFT = 0x10;
         private const int VK_RBUTTON = 0x02;
         private const int WH_MOUSE_LL = 14;
+        // WH_KEYBOARD_LL / WM_KEYDOWN / WM_KEYUP / WM_SYSKEYDOWN / WM_SYSKEYUP /
+        // LowLevelKeyboardProc / SetWindowsHookEx(keyboard) / CallNextHookEx /
+        // UnhookWindowsHookEx kommen aus dem CustomKeymapper-Partial (gleiche
+        // Partial-Klasse, keine doppelten Definitionen nötig).
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct KBDLLHOOKSTRUCT
+        {
+            public uint vkCode;
+            public uint scanCode;
+            public uint flags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
 
         // Click-Through (WS_EX_TRANSPARENT) + Modifier-Bypass + drag-anywhere state
         private bool _clickThroughEnabled;
@@ -70,10 +88,18 @@ namespace FormsSystemStatsWidget.Forms
         private Keys _clickThroughModifierKey = Keys.Control;
         private IntPtr _clickThroughModifierHook = IntPtr.Zero;
         private LowLevelMouseProc? _clickThroughModifierHookProc;
-        private FormBorderStyle? _savedFormBorderStyle;
 
-        // (a) Checkable ctx-menu items: Click-to-Check darf das Menü nicht einklappen
-        private bool _keepMenuOpenAfterCheckableClick;
+        // (e) WH_KEYBOARD_LL-Hook: Modifier down/up wird SOFORT ausgewertet,
+        // auch wenn sich die Maus seit dem letzten Move-Event nicht bewegt hat.
+        private IntPtr _clickThroughModifierKeyHook = IntPtr.Zero;
+        private LowLevelKeyboardProc? _clickThroughModifierKeyHookProc;
+
+        // (d)+(f) Zustand um den FormBorderStyle-Wechsel herum: Handle-Recreate
+        // verwirft Layered-Attributes (Opacity!), Min/Max-Flags und ExStyle.
+        private FormBorderStyle? _savedFormBorderStyle;
+        private bool _maximizeBoxSaved;
+        private bool _minimizeBoxSaved;
+        private int _keepMenuOpenDepth;
 
         // Helper methods for monitor and dock state detection
         [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -985,11 +1011,29 @@ namespace FormsSystemStatsWidget.Forms
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
+
+            // (f) Der FixedToolWindow→None→FixedToolWindow-Wechsel recreatet den
+            // Handle, und WinForms setzt beim Recreate die System-Defaults für
+            // die Caption-Buttons ein (großes X + Min + Max). Die explizit
+            // gemerkten Designer-Flags werden nach jedem Recreate erzwungen,
+            // damit der Restore immer den Original-Zustand ergibt.
+            if (!this._noWindowHandleEnabled && this._savedFormBorderStyle is null)
+            {
+                this.MaximizeBox = false;
+                this.MinimizeBox = false;
+            }
+
             if (this._noWindowHandleEnabled)
             {
                 this.SetWindowToolStyle(true);
             }
+
             this.ApplyClickThroughStyle();
+
+            // (d) Der Handle-Wechsel verwirft die Layered-Window-Attributes —
+            // ohne Re-Apply wird die Fenster-Opacity beim Toggle verloren
+            // (Fenster wird volldeckend undurchsichtig).
+            this.ReapplyWindowOpacity();
         }
 
         private void TrySetWindowTitleSafe(string title)
@@ -1190,10 +1234,12 @@ namespace FormsSystemStatsWidget.Forms
 
         private void ConfigureWindowModeAndContextMenuKeepOpen()
         {
-            // (a) Hauptmenü + rekursiv alle Submenüs verdrahten
-            // (ContextMenuStrip ist selbst der DropDown, daher direkt .Closing)
+            // (a) Hauptmenü + rekursiv alle Submenüs verdrahten:
+            //     - ContextMenuStrip selbst (Top-Level-Closing)
+            //     - jedes DropDownItem (Submenü-Closing)
+            //     - jedes CheckOnClick-Item (Flag bei Click)
             this.contextMenuStrip_widget.Closing += this.KeepDropDownOpenOnCheckableItemClick;
-            this.WireCheckableMenuItemsKeepOpen(this.contextMenuStrip_widget.Items);
+            this.WireMenuItemsKeepOpen(this.contextMenuStrip_widget.Items);
 
             // (b) Click Through toggelt den CheckState (CheckOnClick) und persistiert
             this.toolStripMenuItem_clickThrough.Click += this.ToolStripMenuItem_clickThrough_Click;
@@ -1207,6 +1253,33 @@ namespace FormsSystemStatsWidget.Forms
             // Windows-eigene Move-Loop zieht das Fenster bereits in Echtzeit mit.
             // (Rechts-Klick => ContextMenuStrip bleibt unangetastet.)
             this.MouseDown += this.WidgetMouseDownDragAnywhere;
+
+            // (c) Drag-anywhere auch von Kind-Controls aus: Die Form-WndProc
+            // sieht WM_NCHITTEST nur für Treffer auf der eigenen Fensterfläche;
+            // Kind-Controls (pictureBox_cpu, Ladebalken, Labels) fangen den
+            // Links-Klick als HTCLIENT ab. Forward deshalb den Links-MouseDown
+            // aufs Kind-Handle als WM_NCLBUTTONDOWN/HTCAPTION — Windows'
+            // Move-Loop zieht dann das Top-Level-Fenster mit.
+            this.WireChildControlsDragAnywhere();
+        }
+
+        private void WireChildControlsDragAnywhere()
+        {
+            foreach (Control child in this.Controls)
+            {
+                child.MouseDown += this.ChildControlMouseDownDragAnywhere;
+            }
+        }
+
+        private void ChildControlMouseDownDragAnywhere(object? sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left
+                && this.IsDragAnywhereEnabled
+                && sender is Control child
+                && child.IsHandleCreated)
+            {
+                _ = SendMessage(child.Handle, WM_NCLBUTTONDOWN, (IntPtr) HTCAPTION, IntPtr.Zero);
+            }
         }
 
         private void WidgetMouseDownDragAnywhere(object? sender, MouseEventArgs e)
@@ -1217,7 +1290,7 @@ namespace FormsSystemStatsWidget.Forms
             }
         }
 
-        private void WireCheckableMenuItemsKeepOpen(ToolStripItemCollection items)
+        private void WireMenuItemsKeepOpen(ToolStripItemCollection items)
         {
             foreach (ToolStripItem item in items)
             {
@@ -1228,37 +1301,37 @@ namespace FormsSystemStatsWidget.Forms
 
                 if (menuItem.CheckOnClick)
                 {
-                    // Click-to-Check: Flag setzen, damit das zugehörige DropDown
-                    // (eigenes wie Elternmenü) beim anschließenden ItemClicked-Close
-                    // nicht zuklappt. Click (nicht CheckedChanged) wird beobachtet,
-                    // damit programmatische Checked-Zuweisungen das Flag nicht setzen.
                     menuItem.Click += this.CheckableMenuItemClicked_KeepMenuOpen;
                 }
 
                 if (menuItem.HasDropDownItems)
                 {
+                    // Submenü-Closing + rekursiv in das Submenü
                     menuItem.DropDown.Closing += this.KeepDropDownOpenOnCheckableItemClick;
-                    this.WireCheckableMenuItemsKeepOpen(menuItem.DropDownItems);
+                    this.WireMenuItemsKeepOpen(menuItem.DropDownItems);
                 }
             }
         }
 
         private void CheckableMenuItemClicked_KeepMenuOpen(object? sender, EventArgs e)
         {
-            this._keepMenuOpenAfterCheckableClick = true;
+            // Ein Item wurde geklickt => solange das Flag >= 1 ist, bleibt
+            // das Menü offen. Das Depth-Feld verhindert, dass ein Submenü-
+            // Close (das zuerst feuert) das Flag zurücksetzt bevor der
+            // Parent-Close (zweiter) das Flag sehen kann.
+            this._keepMenuOpenDepth++;
         }
 
         private void KeepDropDownOpenOnCheckableItemClick(object? sender, ToolStripDropDownClosingEventArgs e)
         {
             if (e.CloseReason != ToolStripDropDownCloseReason.ItemClicked)
             {
-                this._keepMenuOpenAfterCheckableClick = false;
                 return;
             }
 
-            if (this._keepMenuOpenAfterCheckableClick)
+            if (this._keepMenuOpenDepth > 0)
             {
-                this._keepMenuOpenAfterCheckableClick = false;
+                this._keepMenuOpenDepth--;
                 e.Cancel = true;
             }
         }
@@ -1317,6 +1390,18 @@ namespace FormsSystemStatsWidget.Forms
 
         private void InstallClickThroughModifierHook()
         {
+            this.InstallClickThroughModifierMouseHook();
+            this.InstallClickThroughModifierKeyHook();
+        }
+
+        private void UninstallClickThroughModifierHook()
+        {
+            this.UninstallClickThroughModifierMouseHook();
+            this.UninstallClickThroughModifierKeyHook();
+        }
+
+        private void InstallClickThroughModifierMouseHook()
+        {
             if (this._clickThroughModifierHook != IntPtr.Zero)
             {
                 return;
@@ -1342,7 +1427,7 @@ namespace FormsSystemStatsWidget.Forms
             }
         }
 
-        private void UninstallClickThroughModifierHook()
+        private void UninstallClickThroughModifierMouseHook()
         {
             if (this._clickThroughModifierHook != IntPtr.Zero)
             {
@@ -1352,24 +1437,91 @@ namespace FormsSystemStatsWidget.Forms
             }
         }
 
+        // (e) WH_KEYBOARD_LL-Hook: Der Modifier-Zustand wird bei JEDER Tastatur-
+        // Aktion (down UND up) sofort ausgewertet — auch wenn die Maus seit dem
+        // letzten Move-Event unverändert bleibt. Vorher hat nur der Mouse-Hook
+        // den Bypass ausgelöst, d.h. Modifier gedrückt halten bei stationärer
+        // Maus => Klick ging trotzdem durchs Fenster.
+        private void InstallClickThroughModifierKeyHook()
+        {
+            if (this._clickThroughModifierKeyHook != IntPtr.Zero)
+            {
+                return;
+            }
+
+            if (!this.IsHandleCreated)
+            {
+                return;
+            }
+
+            this._clickThroughModifierKeyHookProc = this.ClickThroughModifierKeyHookCallback;
+            try
+            {
+                this._clickThroughModifierKeyHook = SetWindowsHookEx(WH_KEYBOARD_LL, this._clickThroughModifierKeyHookProc, IntPtr.Zero, 0u);
+            }
+            catch
+            {
+                this._clickThroughModifierKeyHook = IntPtr.Zero;
+            }
+        }
+
+        private void UninstallClickThroughModifierKeyHook()
+        {
+            if (this._clickThroughModifierKeyHook != IntPtr.Zero)
+            {
+                _ = UnhookWindowsHookEx(this._clickThroughModifierKeyHook);
+                this._clickThroughModifierKeyHook = IntPtr.Zero;
+                this._clickThroughModifierKeyHookProc = null;
+            }
+        }
+
+        private IntPtr ClickThroughModifierKeyHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0
+                && (wParam == (IntPtr) WM_KEYDOWN || wParam == (IntPtr) WM_SYSKEYDOWN
+                    || wParam == (IntPtr) WM_KEYUP || wParam == (IntPtr) WM_SYSKEYUP))
+            {
+                this.RefreshClickThroughTransparencyForModifier();
+            }
+
+            return CallNextHookEx(this._clickThroughModifierKeyHook, nCode, wParam, lParam);
+        }
+
+        /// <summary>
+        /// Gemeinsamer Kern: WS_EX_TRANSPARENT anhand des aktuellen Modifier-Zustands
+        /// setzen oder löschen. Wird vom Mouse-Hook, Key-Hook und ApplyClickThroughStyle
+        /// geteilt.
+        /// </summary>
+        private void RefreshClickThroughTransparencyForModifier()
+        {
+            if (!this._clickThroughEnabled
+                || !this.IsHandleCreated
+                || this.IsDisposed || this.Disposing || this._closing)
+            {
+                return;
+            }
+
+            bool modifierDown = this.IsClickThroughModifierDown();
+            int exStyle = GetWindowLong(this.Handle, GWL_EXSTYLE);
+            bool isTransparent = (exStyle & WS_EX_TRANSPARENT) != 0;
+
+            if (modifierDown && isTransparent)
+            {
+                // Modifier gehalten => Fenster wieder "angreifen" können
+                _ = SetWindowLong(this.Handle, GWL_EXSTYLE, exStyle & ~WS_EX_TRANSPARENT);
+            }
+            else if (!modifierDown && !isTransparent)
+            {
+                // Modifier hoch => zurück in den Click-Through-Modus
+                _ = SetWindowLong(this.Handle, GWL_EXSTYLE, exStyle | WS_EX_TRANSPARENT);
+            }
+        }
+
         private IntPtr ClickThroughModifierHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
-            if (nCode >= 0 && this._clickThroughEnabled && !this._closing && this.IsHandleCreated && !this.IsDisposed && !this.Disposing)
+            if (nCode >= 0)
             {
-                bool modifierDown = this.IsClickThroughModifierDown();
-                int exStyle = GetWindowLong(this.Handle, GWL_EXSTYLE);
-                bool isTransparent = (exStyle & WS_EX_TRANSPARENT) != 0;
-
-                if (modifierDown && isTransparent)
-                {
-                    // Modifier gehalten => Fenster wieder "angreifen" können
-                    _ = SetWindowLong(this.Handle, GWL_EXSTYLE, exStyle & ~WS_EX_TRANSPARENT);
-                }
-                else if (!modifierDown && !isTransparent)
-                {
-                    // Modifier hoch => zurück in den Click-Through-Modus
-                    _ = SetWindowLong(this.Handle, GWL_EXSTYLE, exStyle | WS_EX_TRANSPARENT);
-                }
+                this.RefreshClickThroughTransparencyForModifier();
             }
 
             return CallNextHookEx(this._clickThroughModifierHook, nCode, wParam, lParam);
@@ -1412,6 +1564,8 @@ namespace FormsSystemStatsWidget.Forms
             this._noWindowHandleEnabled = this.toolStripMenuItem_noWindowHandle.Checked;
             this._persistentSettings.NoWindowHandle = this._noWindowHandleEnabled;
             this.ApplyNoWindowHandleStyle();
+            this.ApplyGpuLayout();
+            this.ReapplyWindowOpacity();
             this.SavePersistentSettings();
         }
 
@@ -1422,6 +1576,14 @@ namespace FormsSystemStatsWidget.Forms
                 if (this.FormBorderStyle != FormBorderStyle.None)
                 {
                     this._savedFormBorderStyle = this.FormBorderStyle;
+
+                    // (f) Min/Max-Box-Flags explizit sichern: FixedToolWindow hat
+                    // beim Designen keine Buttons; nach dem None-Recreate setzt
+                    // WinForms sonst die System-Defaults (Min+Max+X) ein.
+                    this._maximizeBoxSaved = this.MaximizeBox;
+                    this._minimizeBoxSaved = this.MinimizeBox;
+                    this.MaximizeBox = false;
+                    this.MinimizeBox = false;
                     this.FormBorderStyle = FormBorderStyle.None;
                 }
 
@@ -1430,9 +1592,24 @@ namespace FormsSystemStatsWidget.Forms
             else if (this._savedFormBorderStyle.HasValue)
             {
                 FormBorderStyle restore = this._savedFormBorderStyle.Value;
+                bool restoreMax = this._maximizeBoxSaved;
+                bool restoreMin = this._minimizeBoxSaved;
                 this._savedFormBorderStyle = null;
+
+                // Flags VOR dem FormBorderStyle-Wechsel setzen: der Wechsel
+                // recreatet den Handle synchron, und OnHandleCreated erzwingt
+                // die Flags erneut — würde man ihnen danach zuordnen, würden
+                // Min/Max-Buttons wieder auftauchen.
+                this.MaximizeBox = restoreMax;
+                this.MinimizeBox = restoreMin;
                 this.FormBorderStyle = restore;
                 this.SetWindowToolStyle(false);
+
+                // (b) FixedToolWindow-Rahmen wieder aufbauen, BEVOR der Size-
+                // Lock greift: sonst rechnet MinimumSize/MaximumSize (die
+                // ApplyGpuLayout auf die Caption-Größe festnagelt) den
+                // borderless-Size-Stand in den Restore mit ein.
+                this.ApplyGpuLayout();
             }
         }
 
@@ -1454,6 +1631,28 @@ namespace FormsSystemStatsWidget.Forms
         }
 
         /// <summary>
+        /// (d) Layered-Window-Attributes (Alpha) überleben einen
+        /// Handle-Recreate (FormBorderStyle-Wechsel) NICHT. Frische Werte
+        /// immer aus dem persistenten Opacity-Wert ziehen und neu anwenden —
+        /// unabhängig davon, ob das Textfeld gerade bespielt wird.
+        /// </summary>
+        private void ReapplyWindowOpacity()
+        {
+            if (!this.IsHandleCreated)
+            {
+                return;
+            }
+
+            float opacity = this._persistentSettings.WindowOpacity / 100f;
+            opacity = Math.Clamp(opacity, 0.1f, 1.0f);
+            CustomOpacity = opacity;
+
+            int exStyle = GetWindowLong(this.Handle, GWL_EXSTYLE);
+            _ = SetWindowLong(this.Handle, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
+            _ = SetLayeredWindowAttributes(this.Handle, 0, (byte) (opacity * 255), 0x00000002);
+        }
+
+        /// <summary>
         /// Drag-anywhere ist aktiv, wenn entweder No Window Handle greift oder
         /// Click Through + Modifier-Bypass das Fenster angreifbar macht.
         /// </summary>
@@ -1471,7 +1670,15 @@ namespace FormsSystemStatsWidget.Forms
             int clientHeight = hasSecondGpu ? MultiGpuClientHeight : SingleGpuClientHeight;
             this.ClientSize = new Size(this.ClientSize.Width, clientHeight);
 
-            Size windowSize = new(256, clientHeight + 39);
+            // (b) Im borderless-Modus (FormBorderStyle.None) gibt es keine
+            // Caption und keinen Rahmen — dann ist die Fenstergröße = Client-
+            // größe. Der alte +39-Puffer (FixedToolWindow-Caption) passt nur
+            // ins With-Handle-Bild und ließ das Widget nach unten/rechts
+            // über die Inhaltsladebalken hinauswachsen.
+            bool borderless = this.FormBorderStyle == FormBorderStyle.None;
+            Size windowSize = borderless
+                ? new Size(240, clientHeight)
+                : new Size(256, clientHeight + 39);
             this.MinimumSize = windowSize;
             this.MaximumSize = windowSize;
         }
