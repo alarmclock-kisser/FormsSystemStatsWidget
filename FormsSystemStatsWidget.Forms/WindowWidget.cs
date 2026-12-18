@@ -62,6 +62,10 @@ namespace FormsSystemStatsWidget.Forms
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
         private const int VK_CONTROL = 0x11;
         private const int VK_MENU = 0x12;
         private const int VK_SHIFT = 0x10;
@@ -101,12 +105,24 @@ namespace FormsSystemStatsWidget.Forms
         // (c) Drag-anywhere über Kind-Controls (pictureBox_cpu, Ladebalken):
         // Ein IMessageFilter im Application-Message-Loop sieht JEDE Nachricht
         // VOR der Disposition. WM_LBUTTONDOWN, dessen HWND ein Kind des Widgets
-        // ist, wird auf das Formular-HWND als WM_NCLBUTTONDOWN/HTCAPTION
-        // umgebogen — Windows' Move-Loop zieht dann das Top-Level-Fenster.
-        // (Der alte Control.MouseDown-Ansatz greift nicht: im HTCAPTION-Modus
-        // fängt die Form-WndProc den Treffer per WM_NCHITTEST ab, bevor das
+        // ist, wird VOR der Disposition geschluckt: der Klick zählt weiter als
+        // Klick auf dem Kind (BeginInvoke-Deferral), während die Fenster-Move-
+        // Loop via WM_NCLBUTTONDOWN/HTCAPTION startet — Windows' Move-Loop zieht
+        // dann das Top-Level-Fenster in Echtzeit mit.
+        // (Ein Control.MouseDown-Ansatz greift nicht: im HTCAPTION-Modus fängt
+        // die Form-WndProc den Treffer per WM_NCHITTEST ab, bevor das
         // Kind-WndProc den Klick je sieht.)
         private IMessageFilter? _childDragMessageFilter;
+
+        // (c) Replay-Guard: BeginChildControlDrag postet das WM_LBUTTONDOWN per
+        // PostMessage erneut an das Kind, damit der Klick dort Zaählt (Tooltip,
+        // Hover, Focus). Der Repost läuft wieder durch denselben Message-Loop —
+        // normalerweise verschluckt ihn die Windows-Move-Loop (sie umgeht den
+        // manageden Filter), erreicht er doch einmal den Filter, lässt ihn der
+        // Guard genau einmal durch, statt die Drag-Deferral erneut zu starten
+        // (Post-Kaskade + verschachtelte Move-Loops). Wird direkt vor dem Post
+        // scharf geschaltet und direkt nach Ende der Move-Loop wieder gelöscht.
+        private int _childDragReplayPending;
         private bool _maximizeBoxSaved;
         private bool _minimizeBoxSaved;
         private int _keepMenuOpenDepth;
@@ -1012,8 +1028,7 @@ namespace FormsSystemStatsWidget.Forms
                 // während Links-Maus down gehalten wird (nicht erst nach dem Loslassen).
                 // Rechte-Maus down => HTCLIENT, damit das ContextMenuStrip per
                 // Right-Click weiterhin geöffnet werden kann.
-                bool rightButtonDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
-                if (!rightButtonDown)
+                if (!this.IsRightMouseButtonDown())
                 {
                     m.Result = (IntPtr)HTCAPTION;
                     return;
@@ -1022,6 +1037,21 @@ namespace FormsSystemStatsWidget.Forms
 
             base.WndProc(ref m);
         }
+
+        /// <summary>
+        /// Ist die rechte Maustaste (physisch) gerade gedrückt? Seam für die
+        /// Tests: WM_NCHITTEST liefert HTCAPTION nur, wenn die rechte Taste
+        /// NICHT gedrückt ist.
+        /// </summary>
+        private bool IsRightMouseButtonDown() => (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+
+        /// <summary>
+        /// Test-Seam: die reine Hit-Test-Entscheidung von WndProc, ohne
+        /// physischen Tastenzustand. false => HTCLIENT (Base-WndProc),
+        /// true => HTCAPTION (Drag-anywhere).
+        /// </summary>
+        internal bool DragAnywhereHitTestShouldBeCaption(bool rightButtonDown) =>
+            this.IsDragAnywhereEnabled && !rightButtonDown;
 
         /// <summary>
         /// Der Handle kann (re-)created werden, z.B. beim FormBorderStyle-Wechsel
@@ -1309,19 +1339,81 @@ namespace FormsSystemStatsWidget.Forms
         }
 
         /// <summary>
-        /// (c) IMessageFilter: WM_LBUTTONDOWN, dessen Ziel-HWND ein Kind-Control
-        /// des Widgets ist, wird VOR der Disposition auf das Formular-HWND als
-        /// WM_NCLBUTTONDOWN/HTCAPTION umgebogen. Der Filter lebt im
-        /// Application-Message-Loop und sieht damit JEDE Nachricht — auch die,
-        /// die das Kind-WndProc sonst als HTCLIENT verschluckt hätte.
+        /// (c) Wird vom Child-Drag-Message-Filter aufgerufen, wenn ein
+        /// Links-Klick auf einem Kind-Control (pictureBox_cpu, Ladebalken …)
+        /// gelandet ist:
+        ///  1. BeginInvoke-Deferral schickt das WM_LBUTTONDOWN asynchron
+        ///     zurück in die Kind-WndProc => der Klick ZÄHLT (Tooltips,
+        ///     Hover-State, Focus — alles bleibt wie gewohnt).
+        ///  2. Die Move-Loop wird als WM_NCLBUTTONDOWN/HTCAPTION direkt aufs
+        ///     Fenster-HWND geschickt => Windows' Move-Loop zieht das
+        ///     Top-Level-Fenster ab der Klickposition mit.
+        /// Reihenfolge ist egal: beide Wege sind entkoppelt (Post vs. Move-Loop).
+        /// </summary>
+        // internal virtual: Test-Subklasse (FormsSystemStatsWidget.Tests) kann
+        // das Drag-Defer aufzeichnen, ohne echte Move-Loop zu starten.
+        internal virtual void BeginChildControlDrag(IntPtr childHandle, IntPtr lParam)
+        {
+            try
+            {
+                _ = this.BeginInvoke(new Action(() =>
+                {
+                    if (this.IsDisposed || this.Disposing || !this.IsHandleCreated)
+                    {
+                        return;
+                    }
+
+                    // (1) Klick zählt: WM_LBUTTONDOWN mit denselben Screen-
+                    // Coords erneut an das Kind-Handle posten. Die WndProc
+                    // rechnet sie selbst in Client-Coords um. Der Replay-Guard
+                    // steht VOR dem Post: läuft der Repost doch einmal durch
+                    // den manageden Filter (statt über die Move-Loop), lässt
+                    // ihn der Guard genau einmal durch.
+                    bool posted = PostMessage(childHandle, ChildDragMessageConstants.WM_LBUTTONDOWN, IntPtr.Zero, lParam);
+                    if (posted)
+                    {
+                        Interlocked.Exchange(ref _childDragReplayPending, 1);
+                    }
+
+                    // (2) Move-Loop starten: HTCAPTION-Deferral aufs Fenster-
+                    // HWND (Screen-Coords 1:1 — identisch zum bewährten
+                    // Form-Hintergrund-Deferral in InitializeWidgetMouseHandlers).
+                    // Blockiert bis zum Loslassen der Maustaste — der Guard
+                    // wird danach gelöscht.
+                    _ = SendMessage(this.Handle, WM_NCLBUTTONDOWN, (IntPtr) HTCAPTION, lParam);
+
+                    if (posted)
+                    {
+                        Interlocked.Exchange(ref _childDragReplayPending, 0);
+                    }
+                }));
+            }
+            catch (InvalidOperationException)
+            {
+                // Handle zwischen Filter und BeginInvoke weg — Move-Loop notfalls
+                // direkt versuchen.
+                if (!this.IsDisposed && !this.Disposing && this.IsHandleCreated)
+                {
+                    _ = SendMessage(this.Handle, WM_NCLBUTTONDOWN, (IntPtr) HTCAPTION, lParam);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Test-Seam für den Replay-Guard (siehe <c>_childDragReplayPending</c>).
+        /// </summary>
+        internal bool ChildDragReplayGuardArmed => Interlocked.CompareExchange(ref _childDragReplayPending, 0, 0) > 0;
+
+        internal void ArmChildDragReplayGuard() => Interlocked.Exchange(ref _childDragReplayPending, 1);
+
+        /// <summary>
+        /// (c) Drag-Start auf einem Kind-Control (pictureBox_cpu, Ladebalken …).
+        /// Der Filter fängt das WM_LBUTTONDOWN VOR der Disposition ab (das
+        /// Kind-WndProc hätte es als HTCLIENT verschluckt) und leitet es über
+        /// den Owner in das Drag-Anywhere-Deferral.
         /// </summary>
         private sealed class ChildControlDragMessageFilter : IMessageFilter
         {
-            private const int WM_LBUTTONDOWN = 0x0201;
-            private const int WM_LBUTTONUP = 0x0202;
-            private const int WM_NCLBUTTONUP = 0x00A3;
-            private const int WM_MOUSEMOVE = 0x0200;
-
             private readonly WindowWidget _owner;
 
             internal ChildControlDragMessageFilter(WindowWidget owner)
@@ -1332,7 +1424,7 @@ namespace FormsSystemStatsWidget.Forms
             public bool PreFilterMessage(ref Message m)
             {
                 WindowWidget owner = _owner;
-                if (m.Msg != WM_LBUTTONDOWN
+                if (m.Msg != ChildDragMessageConstants.WM_LBUTTONDOWN
                     || !owner.IsDragAnywhereEnabled
                     || owner.IsDisposed
                     || owner.Disposing
@@ -1363,13 +1455,62 @@ namespace FormsSystemStatsWidget.Forms
                     return false;
                 }
 
-                // Drag-Start auf dem Kind-Handle => Move-Loop des Top-Level-
-                // Fensters. lParam (Screen-Coords) unverändert durchreichen;
-                // das Up/Move des Loops kommt per Capture vom System selbst.
-                _ = SendMessage(owner.Handle, WM_NCLBUTTONDOWN, (IntPtr) HTCAPTION, m.LParam);
+                // Repost aus BeginChildControlDrag (Klick-Zählung): genau einmal
+                // durchlassen statt erneut als Drag-Start deuten.
+                if (Interlocked.CompareExchange(ref owner._childDragReplayPending, 0, 0) > 0)
+                {
+                    _ = Interlocked.Decrement(ref owner._childDragReplayPending);
+                    Logger.Log($"[WindowWidget] Child drag filter: replayed WM_LBUTTONDOWN passed through to child 0x{target:X}.");
+                    return false;
+                }
+
+                // Der Klick ZAHLT (als wäre er beim Kind gelandet) und startet
+                // GLEICHZEITIG die Fenster-Move-Loop via HTCAPTION-Deferral.
+                Logger.Log($"[WindowWidget] Child drag filter: intercepted WM_LBUTTONDOWN on child 0x{target:X} (drag-anywhere).");
+                owner.BeginChildControlDrag(target, m.LParam);
                 return true;
             }
         }
+
+        private static class ChildDragMessageConstants
+        {
+            public const int WM_LBUTTONDOWN = 0x0201;
+        }
+
+        /// <summary>
+        /// Test-Seam: ein Mouse-Event direkt auf einem (unsichtbaren) Control
+        /// auslösen — der Weg über <c>Control.Handle</c> + SendMessage
+        /// durchläuft WndProc → Control.WndProc → das Managed-Event. Damit
+        /// können Klicks ohne echte Maus bewegt werden.
+        /// </summary>
+        internal void RaiseMouse(Control target, MouseButtons button, Point clientPoint)
+        {
+            if (!target.IsHandleCreated)
+            {
+                throw new InvalidOperationException($"Control '{target.Name}' hat kein Handle.");
+            }
+
+            int x = clientPoint.X & 0xFFFF;
+            int y = clientPoint.Y & 0xFFFF;
+            IntPtr lParam = (IntPtr)((y << 16) | x);
+
+            (int down, int up) = button switch
+            {
+                MouseButtons.Left => (0x0201, 0x0202),
+                MouseButtons.Right => (0x0204, 0x0205),
+                _ => (0x0201, 0x0202),
+            };
+
+            _ = SendMessage(target.Handle, down, (IntPtr)1, lParam);
+            _ = SendMessage(target.Handle, up, IntPtr.Zero, lParam);
+        }
+
+        /// <summary>
+        /// Test-Seam: ein Mouse-Event auf dem Formular-HWND auslösen
+        /// (client-coords relativ zum Formular).
+        /// </summary>
+        internal void RaiseFormMouse(MouseButtons button, Point clientPoint) =>
+            this.RaiseMouse(this, button, clientPoint);
 
         private void WidgetMouseDownDragAnywhere(object? sender, MouseEventArgs e)
         {
