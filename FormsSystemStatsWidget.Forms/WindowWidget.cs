@@ -41,6 +41,40 @@ namespace FormsSystemStatsWidget.Forms
         internal const int GWL_EXSTYLE = -20;
         internal const int WS_EX_LAYERED = 0x80000;
 
+        // ── Click-Through / No-Window-Handle window-mode plumbing ─────────────
+        // UnhookWindowsHookEx / CallNextHookEx / SetWindowPos existieren bereits
+        // über den CustomKeymapper- bzw. Llama-Partial. SetWindowsHookEx gibt es
+        // dort nur für LowLevelKeyboardProc — hier eine kursorische Deklaration
+        // für den Mouse-Hook, damit beide Signaturen koexistieren.
+        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetWindowsHookExW")]
+        private static extern IntPtr SetWindowsHookExMouseLL(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+
+        private delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        private const int WS_EX_TRANSPARENT = 0x00000020;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const int WM_NCHITTEST = 0x0084;
+        private const int HTCAPTION = 0x02;
+        private const int VK_CONTROL = 0x11;
+        private const int VK_MENU = 0x12;
+        private const int VK_SHIFT = 0x10;
+        private const int VK_RBUTTON = 0x02;
+        private const int WH_MOUSE_LL = 14;
+
+        // Click-Through (WS_EX_TRANSPARENT) + Modifier-Bypass + drag-anywhere state
+        private bool _clickThroughEnabled;
+        private bool _noWindowHandleEnabled;
+        private Keys _clickThroughModifierKey = Keys.Control;
+        private IntPtr _clickThroughModifierHook = IntPtr.Zero;
+        private LowLevelMouseProc? _clickThroughModifierHookProc;
+        private FormBorderStyle? _savedFormBorderStyle;
+
+        // (a) Checkable ctx-menu items: Click-to-Check darf das Menü nicht einklappen
+        private bool _keepMenuOpenAfterCheckableClick;
+
         // Helper methods for monitor and dock state detection
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern IntPtr MonitorFromPoint(Point pt, uint dwFlags);
@@ -261,6 +295,7 @@ namespace FormsSystemStatsWidget.Forms
             this.EnsureModelLoadBatsDirectory();
 
             this.BuildOnnxParameterSubmenus();
+            this.ConfigureWindowModeAndContextMenuKeepOpen();
             this.ApplyPersistentSettings();
 
             // Python-Env für ONNX-Genai-Server initial checken (einmalig am Startup)
@@ -855,6 +890,21 @@ namespace FormsSystemStatsWidget.Forms
             SmartPromptOptimizationSettings.StrictToolCallingRulesInjectionPrompt = this._persistentSettings.StrictToolCallingRulesInjectionPrompt;
 
             this.toolStripMenuItem_blackOutMode.Checked = this._persistentSettings.BlackOutMode;
+
+            // Window-Mode: Click Through (+Modifier-Bypass) und No Window Handle
+            // aus der JSON-Persistenz wiederherstellen und Styles anwenden.
+            this.toolStripMenuItem_clickThrough.Checked = this._persistentSettings.ClickThroughEnabled;
+            this._clickThroughEnabled = this.toolStripMenuItem_clickThrough.Checked;
+            string persistedClickThroughModifier = this._persistentSettings.ClickThroughModifier;
+            this.toolStripComboBox_clickOntoHotkey.Text = this.toolStripComboBox_clickOntoHotkey.Items.Contains(persistedClickThroughModifier)
+                ? persistedClickThroughModifier
+                : "Ctrl";
+            this._clickThroughModifierKey = ParseClickThroughModifierKey(this.toolStripComboBox_clickOntoHotkey.Text);
+            this.toolStripMenuItem_noWindowHandle.Checked = this._persistentSettings.NoWindowHandle;
+            this._noWindowHandleEnabled = this.toolStripMenuItem_noWindowHandle.Checked;
+            this.ApplyNoWindowHandleStyle();
+            this.ApplyClickThroughStyle();
+
             this._onnxSettingsInitialized = true;
         }
 
@@ -883,6 +933,7 @@ namespace FormsSystemStatsWidget.Forms
             this.UpdateTimer.Stop();
             this.StopCloudIpSync();
             this.StopRemoteHosting();
+            this.UninstallClickThroughModifierHook();
             Logger.MessageLogged -= this.HandleLoggerMessageLogged;
 
             if (this._debugConsoleForm != null)
@@ -907,8 +958,38 @@ namespace FormsSystemStatsWidget.Forms
                     this._explicitWidgetCloseRequested = true;
                 }
             }
+            else if (m.Msg == WM_NCHITTEST && this.IsDragAnywhereEnabled)
+            {
+                // Drag-anywhere: Solange keine rechte Maustaste gedrückt ist, gilt die
+                // gesamte Fensterfläche als Titelleiste (HTCAPTION). Windows' eigener
+                // Move-Loop zieht das Fenster dann in Echtzeit mit der Maus mit,
+                // während Links-Maus down gehalten wird (nicht erst nach dem Loslassen).
+                // Rechte-Maus down => HTCLIENT, damit das ContextMenuStrip per
+                // Right-Click weiterhin geöffnet werden kann.
+                bool rightButtonDown = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+                if (!rightButtonDown)
+                {
+                    m.Result = (IntPtr)HTCAPTION;
+                    return;
+                }
+            }
 
             base.WndProc(ref m);
+        }
+
+        /// <summary>
+        /// Der Handle kann (re-)created werden, z.B. beim FormBorderStyle-Wechsel
+        /// (Sizable ↔ None recreatet den Handle): ToolWindow-ExStyle und
+        /// Click-Through-Style müssen danach wieder angewendet werden.
+        /// </summary>
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (this._noWindowHandleEnabled)
+            {
+                this.SetWindowToolStyle(true);
+            }
+            this.ApplyClickThroughStyle();
         }
 
         private void TrySetWindowTitleSafe(string title)
@@ -1099,6 +1180,284 @@ namespace FormsSystemStatsWidget.Forms
                 e.Cancel = true;
             }
         }
+
+        // ═══════════════════════════════════════════════════════════════════
+        // (a) Checkable ContextMenuStrip-Items: Click-to-Check darf das Menü
+        //     (Top-Level wie Submenüs) nicht mehr einklappen.
+        // (b) Click Through: WS_EX_TRANSPARENT + Modifier-Key-Bypass.
+        // (c) No Window Handle: Caption entfernen + Drag-anywhere (HTCAPTION).
+        // ═══════════════════════════════════════════════════════════════════
+
+        private void ConfigureWindowModeAndContextMenuKeepOpen()
+        {
+            // (a) Hauptmenü + rekursiv alle Submenüs verdrahten
+            // (ContextMenuStrip ist selbst der DropDown, daher direkt .Closing)
+            this.contextMenuStrip_widget.Closing += this.KeepDropDownOpenOnCheckableItemClick;
+            this.WireCheckableMenuItemsKeepOpen(this.contextMenuStrip_widget.Items);
+
+            // (b) Click Through toggelt den CheckState (CheckOnClick) und persistiert
+            this.toolStripMenuItem_clickThrough.Click += this.ToolStripMenuItem_clickThrough_Click;
+            this.toolStripComboBox_clickOntoHotkey.SelectedIndexChanged += this.ToolStripComboBox_clickOntoHotkey_SelectedIndexChanged;
+
+            // (c) No Window Handle toggelt den CheckState (CheckOnClick) und persistiert
+            this.toolStripMenuItem_noWindowHandle.Click += this.ToolStripMenuItem_noWindowHandle_Click;
+
+            // Drag-anywhere: das old WM_NCLBUTTONDOWN-Deferral im MouseDown-Handler
+            // würde mit dem echten HTCAPTION-Move-Loop doppelt greifen; die
+            // Windows-eigene Move-Loop zieht das Fenster bereits in Echtzeit mit.
+            // (Rechts-Klick => ContextMenuStrip bleibt unangetastet.)
+            this.MouseDown += this.WidgetMouseDownDragAnywhere;
+        }
+
+        private void WidgetMouseDownDragAnywhere(object? sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && this.IsDragAnywhereEnabled)
+            {
+                this.Capture = false;
+            }
+        }
+
+        private void WireCheckableMenuItemsKeepOpen(ToolStripItemCollection items)
+        {
+            foreach (ToolStripItem item in items)
+            {
+                if (item is not ToolStripMenuItem menuItem)
+                {
+                    continue;
+                }
+
+                if (menuItem.CheckOnClick)
+                {
+                    // Click-to-Check: Flag setzen, damit das zugehörige DropDown
+                    // (eigenes wie Elternmenü) beim anschließenden ItemClicked-Close
+                    // nicht zuklappt. Click (nicht CheckedChanged) wird beobachtet,
+                    // damit programmatische Checked-Zuweisungen das Flag nicht setzen.
+                    menuItem.Click += this.CheckableMenuItemClicked_KeepMenuOpen;
+                }
+
+                if (menuItem.HasDropDownItems)
+                {
+                    menuItem.DropDown.Closing += this.KeepDropDownOpenOnCheckableItemClick;
+                    this.WireCheckableMenuItemsKeepOpen(menuItem.DropDownItems);
+                }
+            }
+        }
+
+        private void CheckableMenuItemClicked_KeepMenuOpen(object? sender, EventArgs e)
+        {
+            this._keepMenuOpenAfterCheckableClick = true;
+        }
+
+        private void KeepDropDownOpenOnCheckableItemClick(object? sender, ToolStripDropDownClosingEventArgs e)
+        {
+            if (e.CloseReason != ToolStripDropDownCloseReason.ItemClicked)
+            {
+                this._keepMenuOpenAfterCheckableClick = false;
+                return;
+            }
+
+            if (this._keepMenuOpenAfterCheckableClick)
+            {
+                this._keepMenuOpenAfterCheckableClick = false;
+                e.Cancel = true;
+            }
+        }
+
+        // ── (b) Click Through ─────────────────────────────────────────────────
+
+        private void ToolStripMenuItem_clickThrough_Click(object? sender, EventArgs e)
+        {
+            this._clickThroughEnabled = this.toolStripMenuItem_clickThrough.Checked;
+            this._persistentSettings.ClickThroughEnabled = this._clickThroughEnabled;
+            this.ApplyClickThroughStyle();
+            this.SavePersistentSettings();
+        }
+
+        private void ToolStripComboBox_clickOntoHotkey_SelectedIndexChanged(object? sender, EventArgs e)
+        {
+            string modifier = this.toolStripComboBox_clickOntoHotkey.Text;
+            this._persistentSettings.ClickThroughModifier = modifier;
+            this._clickThroughModifierKey = ParseClickThroughModifierKey(modifier);
+            this.SavePersistentSettings();
+            this.ApplyClickThroughStyle();
+        }
+
+        /// <summary>
+        /// Schaltet WS_EX_TRANSPARENT (echtes Click-Through über alle Processes hinweg)
+        /// je nach Zustand und Modifier-Phase. Der WH_MOUSE_LL-Hook livet den
+        /// Modifier-Zustand ab: Modifier down => Style temporär entfernen (Fenster
+        /// ist wieder klickbar/ziehbar), Modifier up => wieder durchklickbar.
+        /// </summary>
+        private void ApplyClickThroughStyle()
+        {
+            if (this._clickThroughEnabled)
+            {
+                this.InstallClickThroughModifierHook();
+            }
+            else
+            {
+                this.UninstallClickThroughModifierHook();
+            }
+
+            if (!this.IsHandleCreated)
+            {
+                return;
+            }
+
+            bool wantTransparent = this._clickThroughEnabled && !this.IsClickThroughModifierDown();
+            int exStyle = GetWindowLong(this.Handle, GWL_EXSTYLE);
+            int desired = wantTransparent
+                ? exStyle | WS_EX_TRANSPARENT
+                : exStyle & ~WS_EX_TRANSPARENT;
+            if (desired != exStyle)
+            {
+                _ = SetWindowLong(this.Handle, GWL_EXSTYLE, desired);
+            }
+        }
+
+        private void InstallClickThroughModifierHook()
+        {
+            if (this._clickThroughModifierHook != IntPtr.Zero)
+            {
+                return;
+            }
+
+            if (!this.IsHandleCreated)
+            {
+                return;
+            }
+
+            this._clickThroughModifierHookProc = this.ClickThroughModifierHookCallback;
+            try
+            {
+                // Globaler WH_MOUSE_LL-Hook mit hMod=NULL: Der Callback wird
+                // damit pro Prozess vom Main-ThreadDispatch gemarshallt und
+                // lebt auf dem UI-Thread (kein Cross-Thread-Handle-Fressen,
+                // Marshal.GetHINSTANCE nicht nötig).
+                this._clickThroughModifierHook = SetWindowsHookExMouseLL(WH_MOUSE_LL, this._clickThroughModifierHookProc, IntPtr.Zero, 0u);
+            }
+            catch
+            {
+                this._clickThroughModifierHook = IntPtr.Zero;
+            }
+        }
+
+        private void UninstallClickThroughModifierHook()
+        {
+            if (this._clickThroughModifierHook != IntPtr.Zero)
+            {
+                _ = UnhookWindowsHookEx(this._clickThroughModifierHook);
+                this._clickThroughModifierHook = IntPtr.Zero;
+                this._clickThroughModifierHookProc = null;
+            }
+        }
+
+        private IntPtr ClickThroughModifierHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            if (nCode >= 0 && this._clickThroughEnabled && !this._closing && this.IsHandleCreated && !this.IsDisposed && !this.Disposing)
+            {
+                bool modifierDown = this.IsClickThroughModifierDown();
+                int exStyle = GetWindowLong(this.Handle, GWL_EXSTYLE);
+                bool isTransparent = (exStyle & WS_EX_TRANSPARENT) != 0;
+
+                if (modifierDown && isTransparent)
+                {
+                    // Modifier gehalten => Fenster wieder "angreifen" können
+                    _ = SetWindowLong(this.Handle, GWL_EXSTYLE, exStyle & ~WS_EX_TRANSPARENT);
+                }
+                else if (!modifierDown && !isTransparent)
+                {
+                    // Modifier hoch => zurück in den Click-Through-Modus
+                    _ = SetWindowLong(this.Handle, GWL_EXSTYLE, exStyle | WS_EX_TRANSPARENT);
+                }
+            }
+
+            return CallNextHookEx(this._clickThroughModifierHook, nCode, wParam, lParam);
+        }
+
+        private bool IsClickThroughModifierDown() => this._clickThroughModifierKey switch
+        {
+            Keys.Menu => (GetAsyncKeyState(VK_MENU) & 0x8000) != 0,
+            Keys.ShiftKey => (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0,
+            _ => (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0,
+        };
+
+        private static Keys ParseClickThroughModifierKey(string text) => text switch
+        {
+            "Alt" => Keys.Menu,
+            "Shift" => Keys.ShiftKey,
+            _ => Keys.Control,
+        };
+
+        // ── (c) No Window Handle ──────────────────────────────────────────────
+        //
+        // Recherchebefund: Ein WinForms-Form braucht seinen HWND zwingend zum
+        // Zeichnen und zum Empfangen von Input — wird der Handle "echt" entfernt
+        // (Reparent-/DestroyWindow-Trick), verschwindet das Widget vollständig.
+        // Umsetzung daher über die FormBorderStyle-Umschaltung:
+        //   checked  => FormBorderStyle.None (WinForms rechnet den Rahmen selbst
+        //               sauber nach; ClientSize bleibt pixelgenau erhalten —
+        //               Titelleiste, Buttons und Rand sind komplett weg) plus
+        //               WS_EX_TOOLWINDOW, damit das Widget als Tool-Fenster
+        //               auftritt (Alt+Tab-Verhalten wie ein Overlay).
+        //   unchecked=> vorheriges FormBorderStyle wird wiederhergestellt.
+        // Drag-anywhere läuft darüber via WM_NCHITTEST → HTCAPTION (Windows'
+        // Move-Loop zieht das Fenster in Echtzeit grab-und-draggt); rechte
+        // Maustaste liefert HTCLIENT, damit das ContextMenuStrip öffnet.
+        // Hinweis: Der FormBorderStyle-Wechsel recreatet den Handle;
+        // OnHandleCreated setzt ToolWindow-/Click-Through-ExStyle erneut drauf.
+
+        private void ToolStripMenuItem_noWindowHandle_Click(object? sender, EventArgs e)
+        {
+            this._noWindowHandleEnabled = this.toolStripMenuItem_noWindowHandle.Checked;
+            this._persistentSettings.NoWindowHandle = this._noWindowHandleEnabled;
+            this.ApplyNoWindowHandleStyle();
+            this.SavePersistentSettings();
+        }
+
+        private void ApplyNoWindowHandleStyle()
+        {
+            if (this._noWindowHandleEnabled)
+            {
+                if (this.FormBorderStyle != FormBorderStyle.None)
+                {
+                    this._savedFormBorderStyle = this.FormBorderStyle;
+                    this.FormBorderStyle = FormBorderStyle.None;
+                }
+
+                this.SetWindowToolStyle(true);
+            }
+            else if (this._savedFormBorderStyle.HasValue)
+            {
+                FormBorderStyle restore = this._savedFormBorderStyle.Value;
+                this._savedFormBorderStyle = null;
+                this.FormBorderStyle = restore;
+                this.SetWindowToolStyle(false);
+            }
+        }
+
+        private void SetWindowToolStyle(bool tool)
+        {
+            if (!this.IsHandleCreated)
+            {
+                return;
+            }
+
+            int exStyle = GetWindowLong(this.Handle, GWL_EXSTYLE);
+            int desired = tool
+                ? exStyle | WS_EX_TOOLWINDOW
+                : exStyle & ~WS_EX_TOOLWINDOW;
+            if (desired != exStyle)
+            {
+                _ = SetWindowLong(this.Handle, GWL_EXSTYLE, desired);
+            }
+        }
+
+        /// <summary>
+        /// Drag-anywhere ist aktiv, wenn entweder No Window Handle greift oder
+        /// Click Through + Modifier-Bypass das Fenster angreifbar macht.
+        /// </summary>
+        private bool IsDragAnywhereEnabled => this._noWindowHandleEnabled || this._clickThroughEnabled;
 
         private void ApplyGpuLayout()
         {

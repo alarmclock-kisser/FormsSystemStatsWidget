@@ -86,6 +86,12 @@ namespace FormsSystemStatsWidget.Forms
         public float FontSizeScale { get; set; } = 1.0f;
         public bool BlackOutMode { get; set; } = false;
 
+        // Window-Mode: Click Through (WS_EX_TRANSPARENT) with modifier-key bypass,
+        // and "No Window Handle" (caption removed + drag-anywhere via HTCAPTION).
+        public bool ClickThroughEnabled { get; set; }
+        public string ClickThroughModifier { get; set; } = "Ctrl";
+        public bool NoWindowHandle { get; set; }
+
         // Remote host/client feature (TCP, JSON messages)
         public bool RemoteAllowAllConnections { get; set; } = false;
         public int RemotePort { get; set; } = 6553;

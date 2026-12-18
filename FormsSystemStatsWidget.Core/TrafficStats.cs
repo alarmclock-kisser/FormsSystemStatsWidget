@@ -43,6 +43,13 @@ namespace FormsSystemStatsWidget.Core
         public static double UpBytesPerSecond { get; private set; }
         public static double DownBytesPerSecond { get; private set; }
 
+        /// <summary>
+        /// Bit→Byte-Korrekturfaktor: NIC-Delta-Raten wurden beobachtet konstant um
+        /// Faktor 8 zu hoch (z.B. 56 MB/s angezeigt, ~7 MB/s real). Interne Raten
+        /// werden daher durch 8 geteilt, bevor sie öffentlich sichtbar werden.
+        /// </summary>
+        internal const double TrafficBitsToBytesDivisor = 8.0;
+
         /// <summary>Name of the process with the highest IO rate.</summary>
         public static string TopTalker { get; private set; } = string.Empty;
 
@@ -97,9 +104,15 @@ namespace FormsSystemStatsWidget.Core
                 // (Erklärt die gemeldeten ~50 MB/s an einer 100-MBit-Leitung:
                 //  100 MBit/s = 12,5 MB/s max, Faktor ~8 = Bit/Byte-Verwechslung
                 //  plus Überhöhung durch falschen Zeitnenner.)
+                // Zusätzliche Bit→Byte-Korrektur: Die gemessenen NIC-Raten waren
+                // praktisch immer Faktor 8 zu hoch gegenüber real beobachtetem
+                // Download-Volumen (z.B. 56 MB/s angezeigt vs. ~7 MB/s tatsächlich
+                // im Browser / Mobilfunk-Counter). Die Deltas verhalten sich wie
+                // Bit-Zählungen, deshalb wird die Rate durch 8 geteilt, damit
+                // Anzeige und Schwellwert-Bewertung echte Byte-Raten zeigen.
                 double elapsedSeconds = (nowUtc - _lastSampleUtc).TotalSeconds;
-                UpBytesPerSecond = BarHistory.ComputeBytesPerSecond(totalSent - _lastTotalSent, elapsedSeconds, intervalMs);
-                DownBytesPerSecond = BarHistory.ComputeBytesPerSecond(totalReceived - _lastTotalReceived, elapsedSeconds, intervalMs);
+                UpBytesPerSecond = BarHistory.ComputeBytesPerSecond(totalSent - _lastTotalSent, elapsedSeconds, intervalMs) / TrafficBitsToBytesDivisor;
+                DownBytesPerSecond = BarHistory.ComputeBytesPerSecond(totalReceived - _lastTotalReceived, elapsedSeconds, intervalMs) / TrafficBitsToBytesDivisor;
 
                 _lastTotalSent = totalSent;
                 _lastTotalReceived = totalReceived;

@@ -61,6 +61,7 @@
             toolStripTextBox_opacity = new ToolStripTextBox();
             toolStripMenuItem_clickThrough = new ToolStripMenuItem();
             toolStripComboBox_clickOntoHotkey = new ToolStripComboBox();
+            toolStripMenuItem_noWindowHandle = new ToolStripMenuItem();
             showUsageToolStripMenuItem = new ToolStripMenuItem();
             toolStripTextBox_percentageColor = new ToolStripTextBox();
             alwaysOnTopToolStripMenuItem = new ToolStripMenuItem();
@@ -348,7 +349,7 @@
             // 
             // toolStripMenuItem_opacity
             // 
-            toolStripMenuItem_opacity.DropDownItems.AddRange(new ToolStripItem[] { toolStripTextBox_opacity, toolStripMenuItem_clickThrough, toolStripComboBox_clickOntoHotkey });
+            toolStripMenuItem_opacity.DropDownItems.AddRange(new ToolStripItem[] { toolStripTextBox_opacity, toolStripMenuItem_clickThrough, toolStripComboBox_clickOntoHotkey, toolStripMenuItem_noWindowHandle });
             toolStripMenuItem_opacity.Name = "toolStripMenuItem_opacity";
             toolStripMenuItem_opacity.Size = new Size(290, 22);
             toolStripMenuItem_opacity.Text = "👁 Window Opacity";
@@ -362,6 +363,7 @@
             // 
             // toolStripMenuItem_clickThrough
             // 
+            toolStripMenuItem_clickThrough.CheckOnClick = true;
             toolStripMenuItem_clickThrough.Name = "toolStripMenuItem_clickThrough";
             toolStripMenuItem_clickThrough.Size = new Size(181, 22);
             toolStripMenuItem_clickThrough.Text = "Click Through";
@@ -372,6 +374,13 @@
             toolStripComboBox_clickOntoHotkey.Name = "toolStripComboBox_clickOntoHotkey";
             toolStripComboBox_clickOntoHotkey.Size = new Size(121, 23);
             toolStripComboBox_clickOntoHotkey.Text = "Ctrl";
+            // 
+            // toolStripMenuItem_noWindowHandle
+            // 
+            toolStripMenuItem_noWindowHandle.CheckOnClick = true;
+            toolStripMenuItem_noWindowHandle.Name = "toolStripMenuItem_noWindowHandle";
+            toolStripMenuItem_noWindowHandle.Size = new Size(181, 22);
+            toolStripMenuItem_noWindowHandle.Text = "No Window Handle"; 
             // 
             // showUsageToolStripMenuItem
             // 
@@ -1663,6 +1672,7 @@
         private ToolStripSeparator toolStripSeparator5;
         private ToolStripMenuItem toolStripMenuItem_clickThrough;
         private ToolStripComboBox toolStripComboBox_clickOntoHotkey;
+        private ToolStripMenuItem toolStripMenuItem_noWindowHandle;
         private ToolStripMenuItem toolStripMenuItem_reasoningBudget;
         private ToolStripTextBox toolStripTextBox_reasoningBudget;
         private ToolStripMenuItem ToolStripMenuItem_presencePenalty;
