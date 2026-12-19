@@ -627,9 +627,12 @@ namespace FormsSystemStatsWidget.Forms
             {
                 if (e.Button == MouseButtons.Left)
                 {
+                    this.DragDiag("legacy MouseDown", $"button=Left dragAnywhere={this.IsDragAnywhereEnabled} captureBefore={this.Capture}");
                     this.Capture = false;
                     Message m = Message.Create(this.Handle, 0xA1, new IntPtr(2), IntPtr.Zero);
+                    this.DragDiag("legacy MouseDown", "calling WndProc(0xA1/HTCAPTION, lParam=0) synchronously");
                     this.WndProc(ref m);
+                    this.DragDiag("legacy MouseDown", "WndProc(0xA1) returned");
                     return;
                 }
 
@@ -1031,7 +1034,9 @@ namespace FormsSystemStatsWidget.Forms
                 // während Links-Maus down gehalten wird (nicht erst nach dem Loslassen).
                 // Rechte-Maus down => HTCLIENT, damit das ContextMenuStrip per
                 // Right-Click weiterhin geöffnet werden kann.
-                if (!this.IsRightMouseButtonDown())
+                bool rightDown = this.IsRightMouseButtonDown();
+                this.DragDiag("WndProc NCHITTEST", $"hitTest={(rightDown ? "HTCLIENT (right down)" : "HTCAPTION")}");
+                if (!rightDown)
                 {
                     m.Result = (IntPtr)HTCAPTION;
                     return;
@@ -1345,38 +1350,57 @@ namespace FormsSystemStatsWidget.Forms
         /// (c) Wird vom Child-Drag-Message-Filter aufgerufen, wenn ein
         /// Links-Klick auf einem Kind-Control (pictureBox_cpu, Ladebalken …)
         /// gelandet ist:
-        ///  1. BeginInvoke-Deferral schickt das WM_LBUTTONDOWN asynchron
-        ///     zurück in die Kind-WndProc => der Klick ZÄHLT (Tooltips,
-        ///     Hover-State, Focus — alles bleibt wie gewohnt).
+        ///  1. BeginInvoke-Deferral schickt das WM_LBUTTONDOWN per DIREKTEM
+        ///     SendMessage synchron zurück in die Kind-WndProc => der Klick
+        ///     ZÄHLT (Tooltips, Hover-State, Focus — alles bleibt wie gewohnt).
         ///  2. Die Move-Loop wird als WM_NCLBUTTONDOWN/HTCAPTION direkt aufs
         ///     Fenster-HWND geschickt => Windows' Move-Loop zieht das
         ///     Top-Level-Fenster ab der Klickposition mit.
-        /// Reihenfolge ist egal: beide Wege sind entkoppelt (Post vs. Move-Loop).
+        ///
+        /// WARUM DIREKTES SendMessage UND KEIN PostMessage (Fix gegen den
+        /// 100-%-CPU-Freeze): Das Application-Message-Filter läuft NUR in der
+        /// Messageschleife von Application.ThreadContext — NICHT in der
+        /// DefWindowProc-Nested-Loop der Move-Loop und AUCH NICHT bei einem
+        /// direkten SendMessage aus managedem Code. Mit PostMessage landete
+        /// das Replay-WM_LBUTTONDOWN in der Queue und wurde von der
+        /// Application-Loop WIEDER GESEHEN: Guard war zu dem Zeitpunkt schon
+        /// wieder 0 (Reset nach SendMessage-Rückkehr, vor dem Dispatch) =>
+        /// Filter schluckte es erneut, postete abermalig, Move-Loop lieferte
+        /// sofort zurück (Knopf längst losgelassen) — Endlosschleife mit
+        /// ~0,3 ms/Iteration: 200 % CPU, Window friert komplett ein
+        /// (Repro-Befund: 360.000+ [DRAG]-Zeilen, ticks delta=0).
+        /// Direktes SendMessage umgeht den Filter vollständig — das Kind
+        /// sieht den Klick genau einmal, die Schleife kann nicht neu starten.
         /// </summary>
         // internal virtual: Test-Subklasse (FormsSystemStatsWidget.Tests) kann
         // das Drag-Defer aufzeichnen, ohne echte Move-Loop zu starten.
         internal virtual void BeginChildControlDrag(IntPtr childHandle, IntPtr lParam)
         {
+            this.DragDiag("BeginChildControlDrag", $"child=0x{childHandle.ToInt64():X} lParam=0x{lParam.ToInt64():X} handle=0x{this.Handle.ToInt64():X}");
             try
             {
                 _ = this.BeginInvoke(new Action(() =>
                 {
                     if (this.IsDisposed || this.Disposing || !this.IsHandleCreated)
                     {
+                        this.DragDiag("BeginChildControlDrag deferred", "skipped (disposed/no handle)");
                         return;
                     }
 
                     // (1) Klick zählt: WM_LBUTTONDOWN mit denselben Screen-
-                    // Coords erneut an das Kind-Handle posten. Die WndProc
-                    // rechnet sie selbst in Client-Coords um. Der Replay-Guard
-                    // steht VOR dem Post: läuft der Repost doch einmal durch
-                    // den manageden Filter (statt über die Move-Loop), lässt
-                    // ihn der Guard genau einmal durch.
-                    bool posted = PostMessage(childHandle, ChildDragMessageConstants.WM_LBUTTONDOWN, IntPtr.Zero, lParam);
-                    if (posted)
-                    {
-                        Interlocked.Exchange(ref _childDragReplayPending, 1);
-                    }
+                    // Coords DIREKT per SendMessage an das Kind-Handle (die
+                    // WndProc rechnet sie selbst in Client-Coords um). Kein
+                    // PostMessage: das Replay würde sonst von der
+                    // Application-Loop wieder durch den manageden Filter
+                    // geschickt und (Guard längst gelöscht) erneut als
+                    // Drag-Start gedeutet — die Freeze-Schleife.
+                    // Der Guard bleibt als Sicherheitsnetz stehen (Filter
+                    // consumiert ihn, falls das Replay doch einmal durch
+                    // den manageden Filter läuft).
+                    Interlocked.Exchange(ref _childDragReplayPending, 1);
+                    _ = SendMessage(childHandle, ChildDragMessageConstants.WM_LBUTTONDOWN, IntPtr.Zero, lParam);
+
+                    this.DragDiag("BeginChildControlDrag deferred", $"sent WM_LBUTTONDOWN to child 0x{childHandle.ToInt64():X} (direct SendMessage); starting move-loop SendMessage(0xA1/HTCAPTION) — blocks until mouse release");
 
                     // (2) Move-Loop starten: HTCAPTION-Deferral aufs Fenster-
                     // HWND (Screen-Coords 1:1 — identisch zum bewährten
@@ -1385,10 +1409,13 @@ namespace FormsSystemStatsWidget.Forms
                     // wird danach gelöscht.
                     _ = SendMessage(this.Handle, WM_NCLBUTTONDOWN, (IntPtr) HTCAPTION, lParam);
 
-                    if (posted)
-                    {
-                        Interlocked.Exchange(ref _childDragReplayPending, 0);
-                    }
+                    this.DragDiag("BeginChildControlDrag deferred", "SendMessage(0xA1/HTCAPTION) returned (move-loop ended)");
+
+                    // Guard wieder löschen — das Replay lief per direktes
+                    // SendMessage (umgeht den Filter), der Guard bleibt nur
+                    // als Sicherheitsnetz für den Fall, dass ein Replay
+                    // doch einmal durch den manageden Filter läuft.
+                    Interlocked.Exchange(ref _childDragReplayPending, 0);
                 }));
             }
             catch (InvalidOperationException)
@@ -1397,6 +1424,7 @@ namespace FormsSystemStatsWidget.Forms
                 // direkt versuchen.
                 if (!this.IsDisposed && !this.Disposing && this.IsHandleCreated)
                 {
+                    this.DragDiag("BeginChildControlDrag fallback", "BeginInvoke threw InvalidOperationException; direct SendMessage(0xA1/HTCAPTION)");
                     _ = SendMessage(this.Handle, WM_NCLBUTTONDOWN, (IntPtr) HTCAPTION, lParam);
                 }
             }
@@ -1408,6 +1436,8 @@ namespace FormsSystemStatsWidget.Forms
         internal bool ChildDragReplayGuardArmed => Interlocked.CompareExchange(ref _childDragReplayPending, 0, 0) > 0;
 
         internal void ArmChildDragReplayGuard() => Interlocked.Exchange(ref _childDragReplayPending, 1);
+
+        internal void DisarmChildDragReplayGuard() => Interlocked.Exchange(ref _childDragReplayPending, 0);
 
         /// <summary>
         /// (c) Drag-Start auf einem Kind-Control (pictureBox_cpu, Ladebalken …).
@@ -1470,6 +1500,7 @@ namespace FormsSystemStatsWidget.Forms
                 // Der Klick ZAHLT (als wäre er beim Kind gelandet) und startet
                 // GLEICHZEITIG die Fenster-Move-Loop via HTCAPTION-Deferral.
                 Logger.Log($"[WindowWidget] Child drag filter: intercepted WM_LBUTTONDOWN on child 0x{target:X} (drag-anywhere).");
+                owner.DragDiag("filter PreFilterMessage", $"intercepted WM_LBUTTONDOWN on child 0x{target:X} lParam=0x{m.LParam.ToInt64():X} ownerHwnd=0x{owner.Handle.ToInt64():X}");
                 owner.BeginChildControlDrag(target, m.LParam);
                 return true;
             }
@@ -1521,6 +1552,45 @@ namespace FormsSystemStatsWidget.Forms
             {
                 this.Capture = false;
             }
+        }
+
+        // ── Drag-Freezing-Diagnostik [DRAG] ───────────────────────────────────
+        //
+        // Symptom: Drag-Start auf pictureBox_cpu (Kind-Control) friert das
+        // Widget vollständig ein (kein Drag, kein Menü, keine Timer-Updates;
+        // nur Task-Manager hilft). Die zwei Koexistenz-Pfade für Links-Klicks
+        // auf dem Fenster-HWND:
+        //   (1) Child-Drag-Message-Filter  → BeginInvoke → PostMessage(Kind)
+        //       + blockierendes SendMessage(WM_NCLBUTTONDOWN/HTCAPTION)
+        //   (2) Legacy-Handler             → Message.Create(0xA1/HTCAPTION,
+        //       lParam=0) + SYNCHRONE this.WndProc-Reentry
+        // (2) läuft NUR für Treffer direkt auf der Form (nicht auf dem Kind),
+        // aber die Grenze ist im Feld nicht eindeutig observierbar.
+        // [DRAG]-Zeilen markieren beide Pfade (Filter-Intercept, Deferral
+        // pre/post, NCHITTEST-Ergebnis, Legacy-Handler) plus Timer-Tick-
+        // Herzschläge — der Repro-Launcher dumppt die Puffer-Einträge nach
+        // der Drag-Simulation, damit sichtbar wird, ob und wo der UI-Thread
+        // hängenbleibt (z. B. letzte [DRAG]-Zeile ohne "after SendMessage").
+
+        private int _dragDiagCounter;
+        private long _lastTickDiagMs;
+        private int _tickDiagCount;
+
+        private void DragDiag(string stage, string detail)
+        {
+            Logger.Log($"[DRAG] #{Interlocked.Increment(ref this._dragDiagCounter)} {stage} :: {detail}");
+        }
+
+        private void TickDiag()
+        {
+            long now = Environment.TickCount64;
+            this._tickDiagCount++;
+            if (this._lastTickDiagMs != 0 && now - this._lastTickDiagMs > 1500)
+            {
+                Logger.Log($"[DRAG] timer gap: {now - this._lastTickDiagMs} ms between ticks (ticks={this._tickDiagCount})");
+            }
+
+            this._lastTickDiagMs = now;
         }
 
         private void WireMenuItemsKeepOpen(ToolStripItemCollection items)
@@ -1950,6 +2020,7 @@ namespace FormsSystemStatsWidget.Forms
             try
             {
                 Stopwatch tickStopwatch = Stopwatch.StartNew();
+                this.TickDiag();
                 var gpuRef = this.Gpu;
 
                 var threadsTask = Task.Run(() => CpuStats.GetThreadUsages());

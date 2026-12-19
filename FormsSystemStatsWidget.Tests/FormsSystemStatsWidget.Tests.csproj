@@ -10,6 +10,13 @@
     <IsTestProject>true</IsTestProject>
   </PropertyGroup>
 
+  <!-- StartupOpacityReproApp.cs gehört zum Repro-Launcher-Projekt
+       (StartupOpacityReproApp.csproj, AssemblyName-Override für IVT) —
+       hier per Default-Globbing exclude, sonst "mehrere Einstiegspunkte". -->
+  <ItemGroup>
+    <Compile Remove="StartupOpacityReproApp.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.13.0" />
     <PackageReference Include="MSTest.TestAdapter" Version="3.8.3" />

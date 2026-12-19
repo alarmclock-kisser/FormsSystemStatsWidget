@@ -7,7 +7,52 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <!-- InternalsVisibleTo der Forms-Assembly: der Repro-Launcher ist eine
+         EIGENE Assembly und braucht Zugriff auf die internen Test-Seams
+         (BeginChildControlDrag, ArmChildDragReplayGuard, …).
+         Hinweis: die Test-Assembly selbst heißt "FormsSystemStatsWidget.Tests"
+         (AssemblyName-Default) — der Repro überschreibt den Namen bewusst,
+         damit IVT greift. -->
+    <AssemblyName>FormsSystemStatsWidget.Tests</AssemblyName>
+    <!-- EIGENER Output-Ordner: das Repro-Projekt liegt im Tests-Ordner und
+         würde sonst mit dem Test-Projekt um dieselben Dateinamen
+         (FormsSystemStatsWidget.Tests.{dll,exe,deps,runtimeconfig}) im
+         GEMEINSAMEN bin-Verzeichnis kollidieren — dotnet test überschreibt
+         dann die Repro-Binaries (apphost statt managed exe) und der Repro
+         startet ohne Output. -->
+    <BaseOutputPath>$(MSBuildThisFileDirectory)bin\Repro\</BaseOutputPath>
+    <!-- Repro-Builds nur auf Wunsch (dotnet build … -p:BuildStartupOpacityRepro=true);
+         der AfterTargets-Kopierschritt des Forms-Projekts sonst NICHT in
+         Tests-/Repro-Builds reinen. -->
+    <StartupOpacityReproDir>$(MSBuildThisFileDirectory)bin\Debug\net10.0-windows\</StartupOpacityReproDir>
   </PropertyGroup>
+
+  <!-- Eigener Build-Pfad (OutputType=Exe, EnableDefaultCompileItems=false):
+       die Standard-Build-Targets werden NICHT automatisch attached, wenn
+       BuildDependsOn/BuildOnlyRefAndUnresolvedReferenceCopyLocalMarkerPaths
+       fehlt — hier explizit: BuildDependsOn-Flow nach CoreCompile. -->
+  <Target Name="StartupOpacityReproBuild" DependsOnTargets="$(BuildDependsOn)" />
+
+  <Target Name="CopyStartupOpacityReproBinaries" AfterTargets="StartupOpacityReproBuild">
+    <!-- (1) Repro-Binaries (eigene Assembly + Referenzen) in das
+         Tests-Bin-Verzeichnis spiegeln (dotnet test + Repro-Start aus einem
+         Verzeichnis). -->
+    <Copy SourceFiles="$(TargetPath);@(ReferencePathWithRefAssemblies -> '%(FullPath)')"
+          DestinationFolder="$(StartupOpacityReproDir)"
+          SkipUnchangedFiles="true" />
+    <!-- (2) FormsSystemStatsWidget.OnnxGenaiServer in das Tests-Bin-Verzeichnis
+         spiegeln — identischer Mechanismus wie der AfterTargets-Kopierschritt
+         des Forms-Projekts (FormsSystemStatsWidget.Forms.csproj), damit auch
+         der Repro-Launcher (eigene Build-Output-Struktur) den Server-Ordner
+         beim echten Startup findet. -->
+    <ItemGroup>
+      <StartupOpacityReproOnnxFiles Include="$(MSBuildProjectDirectory)\..\FormsSystemStatsWidget.OnnxGenaiServer\bin\$(Configuration)\net10.0\**\*.*" />
+    </ItemGroup>
+    <Copy SourceFiles="@(StartupOpacityReproOnnxFiles)"
+          DestinationFiles="@(StartupOpacityReproOnnxFiles->'$(StartupOpacityReproDir)OnnxGenaiServer\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true"
+          ContinueOnError="WarnAndContinue" />
+  </Target>
 
   <ItemGroup>
     <Compile Include="StartupOpacityReproApp.cs" />

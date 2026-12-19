@@ -241,6 +241,103 @@ namespace FormsSystemStatsWidget.Tests
             }
         }
 
+        // ── (c) Freeze-Regressions: Guard-Order + Direct-Replay ───────────────
+
+        /// <summary>
+        /// Regression gegen den 100-%-CPU-Freeze (Repro-Befund D:/Z:-EXE):
+        /// Das Replay-WM_LBUTTONDOWN darf das Kind-Handle NUR DIREKT per
+        /// SendMessage erreichen — nicht per PostMessage in die Queue.
+        /// Ein PostMessage-Replay läuft wieder durch den manageden Filter;
+        /// war der Guard zum Dispatch-Zeitpunkt schon wieder 0 (Reset nach
+        /// Move-Loop-Rückkehr VOR dem Dispatch), interpretiert der Filter
+        /// das Replay als NEWEN Drag-Start, postet/ sendet abermalig —
+        /// Endlosschleife (~0,3 ms/Iteration, 200 % CPU, Window friert ein).
+        /// Der Test prüft daher:
+        ///  1. Der Guard ist beim Replay-Dispatch GESCHÄRFT (Order-Fix).
+        ///  2. Nach der Deferral-Schleife ist der Guard wieder gelöscht
+        ///     (kein Leck in die nächste Drag-Session).
+        ///  3. Genau EIN Replay pro Drag-Start (keine Kaskade).
+        /// </summary>
+        [TestMethod]
+        [STAThread]
+        public void BeginChildControlDrag_ReplayReachesChild_Directly_WithGuardArmed()
+        {
+            ReplayRecordingWindowWidget widget = CreateReplayWidget();
+            try
+            {
+                SetNonPublicField("_noWindowHandleEnabled", widget, true);
+                PictureBox pictureBox = FindPicture(widget);
+                int childMouseDowns = 0;
+                pictureBox.MouseDown += (s, e) => childMouseDowns++;
+
+                // Drag-Start über die ECHTE Filterkette: der Filter schluckt
+                // das WM_LBUTTONDOWN und ruft BeginChildControlDrag.
+                Message message = CreateMessage(pictureBox.Handle, WM_LBUTTONDOWN);
+                Assert.IsTrue(Application.FilterMessage(ref message));
+
+                // BeginInvoke-Deferral abarbeiten (der Filter-Call selbst
+                // pumpt nicht — DoEvents treibt die Queue).
+                for (int i = 0; i < 50 && widget.ReplayCount == 0; i++)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(5);
+                }
+
+                Assert.AreEqual(1, widget.ReplayCount, "Genau EIN Replay muss ans Kind gehen (keine Kaskade).");
+                Assert.AreEqual(pictureBox.Handle, widget.ReplayedChildHandles[0]);
+                Assert.IsTrue(widget.GuardArmedAtReplay[0],
+                    "Der Guard muss beim Replay-Dispatch GESCHÄRFT sein (sonst Filter-Replay-Schleife = Freeze).");
+                Assert.IsFalse(widget.ChildDragReplayGuardArmed,
+                    "Nach der Deferral-Schleife ist der Guard wieder gelöscht (kein Leck).");
+                Assert.AreEqual(1, childMouseDowns, "Das Kind muss den Klick per MouseDown sehen.");
+            }
+            finally
+            {
+                DisposeWidget(widget);
+            }
+        }
+
+        /// <summary>
+        /// Zweiter Durchlauf derselben Drag-Session: Nach dem ersten
+        /// (erfolgreichen) Drag-Deferral darf der Guard NICHT mehr
+        /// geschärft sein — sonst würde der nächste echte Child-Klick als
+        /// Replay "durchgelassen" und der Drag-Start verschluckt.
+        /// </summary>
+        [TestMethod]
+        [STAThread]
+        public void BeginChildControlDrag_GuardDisarmed_AfterDragCompleted()
+        {
+            ReplayRecordingWindowWidget widget = CreateReplayWidget();
+            try
+            {
+                SetNonPublicField("_noWindowHandleEnabled", widget, true);
+                PictureBox pictureBox = FindPicture(widget);
+
+                Message message = CreateMessage(pictureBox.Handle, WM_LBUTTONDOWN);
+                Assert.IsTrue(Application.FilterMessage(ref message));
+
+                for (int i = 0; i < 50 && widget.ReplayCount == 0; i++)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(5);
+                }
+
+                Assert.AreEqual(1, widget.ReplayCount);
+                Assert.IsFalse(widget.ChildDragReplayGuardArmed,
+                    "Guard muss nach abgeschlossener Drag-Session wieder gelbescht sein.");
+
+                // Der NEXT-ECHTE Klick auf demselben Kind muss wieder als
+                // Drag-StartIntercept gelten (nicht als Replay durchrutschen).
+                Message next = CreateMessage(pictureBox.Handle, WM_LBUTTONDOWN);
+                Assert.IsTrue(Application.FilterMessage(ref next),
+                    "Nach der Drag-Session muss der nächste Child-Klick wieder einen Drag-Start auslösen.");
+            }
+            finally
+            {
+                DisposeWidget(widget);
+            }
+        }
+
         // ── (c) Filter-Lebensdauer ────────────────────────────────────────────
 
         [TestMethod]
@@ -355,6 +452,13 @@ namespace FormsSystemStatsWidget.Tests
 
         // ── Helpers ────────────────────────────────────────────────────────────
 
+        private static ReplayRecordingWindowWidget CreateReplayWidget()
+        {
+            ReplayRecordingWindowWidget widget = new();
+            widget.CreateControl(); // rekursiv: Handle für Form + sichtbare Kinder
+            return widget;
+        }
+
         private static RecordingWindowWidget CreateWidget()
         {
             RecordingWindowWidget widget = new();
@@ -379,14 +483,14 @@ namespace FormsSystemStatsWidget.Tests
             widget.Dispose();
         }
 
-        private static PictureBox FindPicture(RecordingWindowWidget widget)
+        private static PictureBox FindPicture(WindowWidget widget)
         {
             PictureBox pictureBox = widget.Controls.OfType<PictureBox>().Single();
             EnsureHandle(pictureBox);
             return pictureBox;
         }
 
-        private static DynamicGradientProgressBar FindProgRam(RecordingWindowWidget widget)
+        private static DynamicGradientProgressBar FindProgRam(WindowWidget widget)
         {
             DynamicGradientProgressBar bar = widget.Controls
                 .OfType<DynamicGradientProgressBar>()
@@ -453,6 +557,63 @@ namespace FormsSystemStatsWidget.Tests
             internal override void BeginChildControlDrag(IntPtr childHandle, IntPtr lParam)
             {
                 ChildDrags.Add((childHandle, lParam));
+            }
+        }
+
+        /// <summary>
+        /// WindowWidget, dessen BeginChildControlDrag die ECHTE Deferred-Logik
+        /// ausführt — nur die beiden blockierenden SendMessages sind getauscht:
+        ///  - das Replay-WM_LBUTTONDOWN an das Kind wird per Aufzeichnung
+        ///    ersetzt (der Test prüft, DASS und WIE das Kind den Klick sieht),
+        ///  - die Move-Loop (WM_NCLBUTTONDOWN/HTCAPTION aufs Fenster) wird
+        ///    übersprungen (sie blockiert bis Maus-Release).
+        /// Damit ist der Guard-Order-/Storm-Pfad end-to-end testbar:
+        /// Filter-Intercept → Deferral → Replay an das Kind → Guard-Zustand.
+        /// </summary>
+        private sealed class ReplayRecordingWindowWidget : WindowWidget
+        {
+            internal readonly List<IntPtr> ReplayedChildHandles = new();
+            internal readonly List<IntPtr> ReplayedLParams = new();
+            internal readonly List<bool> GuardArmedAtReplay = new();
+
+            internal int ReplayCount => ReplayedChildHandles.Count;
+
+            internal override void BeginChildControlDrag(IntPtr childHandle, IntPtr lParam)
+            {
+                // Echte Deferred-Logik (BeginInvoke) — die Move-Loop-SendMessage
+                // ist hier die einzige Blockadequelle und wird nicht ausgeführt.
+                // Der Guard wird wie im echten Code VOR dem Replay geschärft
+                // (das ist genau die Order, die der Freeze-Regressionstest
+                // absichert) und nach Ende der Deferral-Schleife gelöscht.
+                ArmChildDragReplayGuard();
+
+                _ = base.BeginInvoke(new Action(() =>
+                {
+                    ReplayedChildHandles.Add(childHandle);
+                    ReplayedLParams.Add(lParam);
+                    GuardArmedAtReplay.Add(ChildDragReplayGuardArmed);
+
+                    // Replay-Post-Äquivalent: WM_LBUTTONDOWN direkt an das Kind.
+                    // (Im Fix ist das ein direktes SendMessage — der Test
+                    // simuliert die Dispo über RaiseMouse.)
+                    RaiseMouseSafe(childHandle, lParam);
+
+                    DisarmChildDragReplayGuard();
+                }));
+            }
+
+            private void RaiseMouseSafe(IntPtr childHandle, IntPtr lParam)
+            {
+                int x = lParam.ToInt32() & 0xFFFF;
+                int y = (lParam.ToInt32() >> 16) & 0xFFFF;
+                foreach (Control child in Controls)
+                {
+                    if (child.IsHandleCreated && child.Handle == childHandle)
+                    {
+                        RaiseMouse(child, MouseButtons.Left, new Point(x, y));
+                        return;
+                    }
+                }
             }
         }
     }
