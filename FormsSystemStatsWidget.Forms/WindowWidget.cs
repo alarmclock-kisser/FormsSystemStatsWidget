@@ -33,6 +33,9 @@ namespace FormsSystemStatsWidget.Forms
         internal static extern int SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
+        internal static extern int GetLayeredWindowAttributes(IntPtr hwnd, out uint crKey, out byte bAlpha, out uint dwFlags);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
         internal static extern int GetWindowLong(IntPtr hwnd, int nIndex);
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -1870,16 +1873,27 @@ namespace FormsSystemStatsWidget.Forms
         {
             if (!this.IsHandleCreated)
             {
+                Logger.Log($"[OPACITY] Reapply skipped (no handle): disposed={this.IsDisposed}");
                 return;
             }
 
             float opacity = this._persistentSettings.WindowOpacity / 100f;
             opacity = Math.Clamp(opacity, 0.1f, 1.0f);
             CustomOpacity = opacity;
+            byte alpha = (byte) (opacity * 255);
 
             int exStyle = GetWindowLong(this.Handle, GWL_EXSTYLE);
             _ = SetWindowLong(this.Handle, GWL_EXSTYLE, exStyle | WS_EX_LAYERED);
-            _ = SetLayeredWindowAttributes(this.Handle, 0, (byte) (opacity * 255), 0x00000002);
+            _ = SetLayeredWindowAttributes(this.Handle, 0, alpha, 0x00000002);
+
+            if (GetLayeredWindowAttributes(this.Handle, out _, out byte readbackAlpha, out uint flags) != 0)
+            {
+                Logger.Log($"[OPACITY] Reapply: hwnd=0x{this.Handle.ToInt64():X} opacity={opacity:F2} setAlpha={alpha} readback={readbackAlpha} flags=0x{flags:X}");
+            }
+            else
+            {
+                Logger.Log($"[OPACITY] Reapply: hwnd=0x{this.Handle.ToInt64():X} opacity={opacity:F2} setAlpha={alpha} readback failed");
+            }
         }
 
         /// <summary>
@@ -2565,7 +2579,9 @@ namespace FormsSystemStatsWidget.Forms
             // Wende die Opacity auf alle direkt enthaltenen Controls an
             int initialStyle = GetWindowLong(this.Handle, GWL_EXSTYLE);
             _ = SetWindowLong(this.Handle, GWL_EXSTYLE, initialStyle | WS_EX_LAYERED);
-            _ = SetLayeredWindowAttributes(this.Handle, 0, (byte) (opacity * 255), 0x00000002);
+            byte alpha = (byte) (opacity * 255);
+            _ = SetLayeredWindowAttributes(this.Handle, 0, alpha, 0x00000002);
+            Logger.Log($"[OPACITY] TextBox-KeyDown apply: hwnd=0x{this.Handle.ToInt64():X} opacity={opacity:F2} alpha={alpha} source={sender?.GetType().Name}");
             if (this._debugConsoleForm != null)
             {
                 this._debugConsoleForm.ApplyOpacity(opacity);
@@ -2605,6 +2621,7 @@ namespace FormsSystemStatsWidget.Forms
                 byte alpha = (byte) (CustomOpacity >= 0.1f && CustomOpacity <= 1.0f ? CustomOpacity * 255 : 255);
 
                 SetLayeredWindowAttributes(this.Handle, 0x0, alpha, 0x0002);
+                Logger.Log($"[OPACITY] BlackOut apply: hwnd=0x{this.Handle.ToInt64():X} enabled={enabled} customOpacity={CustomOpacity:F2} alpha={alpha}");
             }
 
             // 2️⃣ Form background / foreground
