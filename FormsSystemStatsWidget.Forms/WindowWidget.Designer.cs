@@ -83,7 +83,6 @@
             toolStripSeparator1 = new ToolStripSeparator();
             toolStripMenuItem_loadLlamaCppServer = new ToolStripMenuItem();
             toolStripMenuItem_modelsDirectory = new ToolStripMenuItem();
-            toolStripTextBox_modelsDirectory = new ToolStripTextBox();
             toolStripComboBox_ggufModels = new ToolStripComboBox();
             toolStripMenuItem_loadMmproj = new ToolStripMenuItem();
             toolStripMenuItem_specDraft = new ToolStripMenuItem();
@@ -537,17 +536,11 @@
             // 
             // toolStripMenuItem_modelsDirectory
             // 
-            toolStripMenuItem_modelsDirectory.DropDownItems.AddRange(new ToolStripItem[] { toolStripTextBox_modelsDirectory });
             toolStripMenuItem_modelsDirectory.Name = "toolStripMenuItem_modelsDirectory";
             toolStripMenuItem_modelsDirectory.Size = new Size(340, 22);
-            toolStripMenuItem_modelsDirectory.Text = "Set GGUF Models Directory";
-            // 
-            // toolStripTextBox_modelsDirectory
-            // 
-            toolStripTextBox_modelsDirectory.Name = "toolStripTextBox_modelsDirectory";
-            toolStripTextBox_modelsDirectory.Size = new Size(240, 23);
-            toolStripTextBox_modelsDirectory.Text = "D:\\\\Models\\GGUF\\Others\\";
-            toolStripTextBox_modelsDirectory.KeyDown += toolStripTextBox_modelsDirectory_KeyDown;
+            toolStripMenuItem_modelsDirectory.Text = "Set GGUF Models Directory...";
+            toolStripMenuItem_modelsDirectory.ToolTipText = "Click to choose the GGUF models directory.";
+            toolStripMenuItem_modelsDirectory.Click += toolStripMenuItem_modelsDirectory_Click;
             // 
             // toolStripComboBox_ggufModels
             // 
@@ -1594,7 +1587,6 @@
         private ToolStripMenuItem toolStripMenuItem_logGenerationSpeed;
         private ToolStripMenuItem toolStripMenuItem_loadLlamaCppServer;
         private ToolStripMenuItem toolStripMenuItem_modelsDirectory;
-        private ToolStripTextBox toolStripTextBox_modelsDirectory;
         private ToolStripComboBox toolStripComboBox_ggufModels;
         private ToolStripMenuItem toolStripMenuItem_loadMmproj;
         private ToolStripMenuItem toolStripMenuItem_specDraft;

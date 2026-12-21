@@ -284,28 +284,58 @@ namespace FormsSystemStatsWidget.Forms
             this.SavePersistentSettings();
         }
 
-        private void toolStripTextBox_modelsDirectory_KeyDown(object sender, KeyEventArgs e)
+        private void toolStripMenuItem_modelsDirectory_Click(object? sender, EventArgs e)
         {
-            if (e.KeyCode == Keys.Enter)
+            string currentPath = (this._persistentSettings.GgufModelDirectory ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(currentPath))
             {
-                // Validate the path and update the setting if it's a valid directory
-                string path = this.toolStripTextBox_modelsDirectory.Text.Trim();
-                if (Directory.Exists(path))
-                {
-                    LlamaCppModelLoader.GgufModelsDirectory = Path.GetFullPath(path);
-
-                    this.RefreshGgufModels();
-                }
-                else
-                {
-                    _ = MessageBox.Show(this, "The specified directory does not exist. Please enter a valid path.", "Invalid Directory", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    this.toolStripTextBox_modelsDirectory.Text = LlamaCppModelLoader.GgufModelsDirectory;
-                }
+                currentPath = LlamaCppModelLoader.GgufModelsDirectory ?? string.Empty;
             }
 
-            // Add to persistent settings
-            this._persistentSettings.GgufModelDirectory = LlamaCppModelLoader.GgufModelsDirectory;
+            string initialPath = Directory.Exists(currentPath)
+                ? Path.GetFullPath(currentPath)
+                : Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+
+            using var dialog = new FolderBrowserDialog
+            {
+                Description = "Select the GGUF models directory",
+                UseDescriptionForTitle = true,
+                SelectedPath = initialPath,
+                ShowNewFolderButton = false
+            };
+
+            // Keep the context menu from swallowing the dialog on some hosts.
+            this.contextMenuStrip_widget?.Close(ToolStripDropDownCloseReason.ItemClicked);
+
+            DialogResult result = dialog.ShowDialog(this);
+            if (result != DialogResult.OK || string.IsNullOrWhiteSpace(dialog.SelectedPath))
+            {
+                return;
+            }
+
+            this.ApplyGgufModelsDirectory(dialog.SelectedPath, showError: true);
+        }
+
+        private bool ApplyGgufModelsDirectory(string path, bool showError)
+        {
+            string trimmed = (path ?? string.Empty).Trim();
+            if (string.IsNullOrWhiteSpace(trimmed) || !Directory.Exists(trimmed))
+            {
+                if (showError)
+                {
+                    _ = MessageBox.Show(this, "The selected directory does not exist. Please choose a valid folder.", "Invalid Directory", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+
+                return false;
+            }
+
+            string fullPath = Path.GetFullPath(trimmed);
+            LlamaCppModelLoader.GgufModelsDirectory = fullPath;
+            this.RefreshGgufModels();
+
+            this._persistentSettings.GgufModelDirectory = fullPath;
             this.SavePersistentSettings();
+            return true;
         }
 
 

@@ -850,7 +850,6 @@ namespace FormsSystemStatsWidget.Forms
 
             this.toolStripTextBox_opacity.Text = this._persistentSettings.WindowOpacity.ToString() + "%";
             this.toolStripTextBox_opacity_KeyDown(this.toolStripTextBox_opacity, new KeyEventArgs(Keys.Enter));
-            this.toolStripTextBox_modelsDirectory.Text = this._persistentSettings.GgufModelDirectory;
             this.toolStripTextBox_contextSize.Text = this._persistentSettings.ContextSize.ToString();
             this.toolStripTextBox_batchSize.Text = this._persistentSettings.BatchSize.ToString();
             this.toolStripTextBox_gpuLayersCount.Text = this._persistentSettings.GpuLayersCount.ToString();
@@ -896,8 +895,9 @@ namespace FormsSystemStatsWidget.Forms
                 : string.Empty;
             LlamaOllamaBridge.AppendParams = this._persistentSettings.AppendParams;
 
-            this.toolStripTextBox_modelsDirectory.Text = this._persistentSettings.GgufModelDirectory;
-            this.toolStripTextBox_modelsDirectory_KeyDown(this.toolStripTextBox_modelsDirectory, new KeyEventArgs(Keys.Enter));
+            // Apply persisted GGUF models directory without opening dialogs at startup.
+            string configuredGgufDir = this._persistentSettings.GgufModelDirectory ?? string.Empty;
+            this.ApplyGgufModelsDirectory(configuredGgufDir, showError: false);
 
             LlamaOllamaBridge.EnableFormattedLogging = this.toolStripMenuItem_visuallyFormatLog.Checked;
 
