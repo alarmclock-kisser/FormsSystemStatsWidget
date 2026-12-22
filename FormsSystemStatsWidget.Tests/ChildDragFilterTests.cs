@@ -371,16 +371,16 @@ namespace FormsSystemStatsWidget.Tests
             RecordingWindowWidget widget = CreateWidget();
             try
             {
+                bool hasSecondGpu = GetGpu2(widget) is not null;
+                int expectedHeight = hasSecondGpu ? 271 : 223;
+
                 // Explizit auf None: die persistierte Settings-Datei des
                 // Test-Nutzers kann NoWindowHandle=true enthalten und der
                 // Konstruktor hat den Style dann schon umgeschaltet.
                 widget.FormBorderStyle = FormBorderStyle.None;
                 InvokeNonPublic(widget, "ApplyGpuLayout");
 
-                // Content-adaptive Höhe: letzte sichtbare Ladeleiste + Padding.
-                int expectedClientHeight = (int) InvokeNonPublicReturningValue(widget, "CalculateDesiredClientHeight")!;
-
-                Size expected = new(240, expectedClientHeight);
+                Size expected = new(240, expectedHeight);
                 Assert.AreEqual(expected, widget.MinimumSize);
                 Assert.AreEqual(expected, widget.MaximumSize);
             }
@@ -397,15 +397,16 @@ namespace FormsSystemStatsWidget.Tests
             RecordingWindowWidget widget = CreateWidget();
             try
             {
+                bool hasSecondGpu = GetGpu2(widget) is not null;
+                int expectedHeight = hasSecondGpu ? 271 : 223;
+
                 // Explizit mit Rahmen (Designer-Default FixedToolWindow;
                 // persistiertes NoWindowHandle kann schon auf None gestellt
                 // haben — hier bewusst zurück).
                 widget.FormBorderStyle = FormBorderStyle.FixedToolWindow;
                 InvokeNonPublic(widget, "ApplyGpuLayout");
 
-                int expectedClientHeight = (int) InvokeNonPublicReturningValue(widget, "CalculateDesiredClientHeight")!;
-
-                Size expected = new(256, expectedClientHeight + 39);
+                Size expected = new(256, expectedHeight + 39);
                 Assert.AreEqual(expected, widget.MinimumSize);
                 Assert.AreEqual(expected, widget.MaximumSize);
             }
@@ -533,12 +534,6 @@ namespace FormsSystemStatsWidget.Tests
         {
             MethodInfo method = typeof(WindowWidget).GetMethod(name, NonPublicInstance)!;
             method.Invoke(widget, Array.Empty<object?>());
-        }
-
-        private static object? InvokeNonPublicReturningValue(WindowWidget widget, string name)
-        {
-            MethodInfo method = typeof(WindowWidget).GetMethod(name, NonPublicInstance)!;
-            return method.Invoke(widget, Array.Empty<object?>());
         }
 
         private static Message CreateMessage(IntPtr hWnd, int msg, IntPtr lParam = default)
