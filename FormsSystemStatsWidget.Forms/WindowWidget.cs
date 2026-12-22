@@ -965,6 +965,17 @@ namespace FormsSystemStatsWidget.Forms
             this.ApplyNoWindowHandleStyle();
             this.ApplyClickThroughStyle();
 
+            // FIX (dual-GPU): der FormBorderStyle-Wechsel in ApplyNoWindowHandleStyle
+            // recreatet den Handle, aber dieser Startup-Pfad lief bisher OHNE
+            // ApplyGpuLayout-Nachlauf. Das Fenster blieb damit in der
+            // With-Handle-Größe stehen (Client + 39px Caption-Puffer) und wuchs
+            // im No-Handle-Modus um 39px über die GPU2-VRAM-Leiste hinaus.
+            // Der Menu-Toggle (MenuItem_noWindowHandle_Click) rief ApplyGpuLayout
+            // zwar schon auf, aber nur der Startup-RestorePfad brauchte den
+            // Nachlauf — deshalb sah der Bug nur bei persistiertem
+            // NoWindowHandle (v.a. Dual-GPU-Anzeige) aus.
+            this.ApplyGpuLayout();
+
             this._onnxSettingsInitialized = true;
         }
 
