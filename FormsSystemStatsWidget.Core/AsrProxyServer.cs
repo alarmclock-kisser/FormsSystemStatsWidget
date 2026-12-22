@@ -1,0 +1,215 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace FormsSystemStatsWidget.Core
+{
+    /// <summary>
+    /// A lightweight OpenAI-compatible reverse proxy with ASR audio forwarding.
+    /// Listens on a configurable port (default 9000), accepts POST /v1/chat/completions,
+    /// transcribes any audio payloads via the ASR server, and forwards the modified
+    /// request to the llama-server (default port 8080) with a 1:1 response pass-through.
+    /// No Ollama API translation - pure OpenAI-to-OpenAI gateway.
+    /// </summary>
+    public sealed class AsrProxyServer : IDisposable
+    {
+        private readonly HttpListener _listener;
+        private readonly HttpClient _httpClient;
+        private readonly CancellationTokenSource _cts;
+        private readonly Task _runTask;
+        private readonly string _listenPrefix;
+        private bool _disposed;
+
+        public AsrProxyServer(int listenPort, string targetBaseUrl = "http://localhost:8080")
+        {
+            _listener = new HttpListener();
+            _listenPrefix = $"http://localhost:{listenPort}/";
+            _listener.Prefixes.Add(_listenPrefix);
+            _httpClient = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
+            TargetBaseUrl = targetBaseUrl;
+            _cts = new CancellationTokenSource();
+            _runTask = Task.Run(() => RunAsync(_cts.Token));
+        }
+
+        public string TargetBaseUrl { get; }
+        public bool IsRunning => _listener.IsListening && !_disposed;
+
+        public void Stop()
+        {
+            _cts.Cancel();
+            try { _listener.Stop(); } catch { }
+        }
+
+        private async Task RunAsync(CancellationToken ct)
+        {
+            try
+            {
+                _listener.Start();
+                Logger.Log($"[AsrProxy] Listening on {_listenPrefix}");
+
+                while (!ct.IsCancellationRequested && _listener.IsListening)
+                {
+                    HttpListenerContext? ctx = null;
+                    try
+                    {
+                        Task<HttpListenerContext> receiveTask = _listener.GetContextAsync();
+                        ct.Register(() => _listener.Stop());
+                        ctx = await receiveTask;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                    catch (HttpListenerException)
+                    {
+                        break;
+                    }
+
+                    _ = Task.Run(() => HandleRequestAsync(ctx, ct), ct);
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[AsrProxy] Run loop error: {ex.Message}");
+            }
+        }
+
+        private async Task HandleRequestAsync(HttpListenerContext ctx, CancellationToken ct)
+        {
+            try
+            {
+                string path = ctx.Request.Url?.AbsolutePath ?? "";
+                string method = ctx.Request.HttpMethod;
+
+                if (method == "OPTIONS")
+                {
+                    await HandleOptionsAsync(ctx);
+                    return;
+                }
+
+                if (method == "POST" && path == "/v1/chat/completions")
+                {
+                    await HandleChatCompletionsAsync(ctx, ct);
+                    return;
+                }
+
+                if (method == "GET" && path == "/health")
+                {
+                    await HandleHealthAsync(ctx);
+                    return;
+                }
+
+                // Unknown endpoint - 404
+                await WriteJsonAsync(ctx, HttpStatusCode.NotFound, new { error = "Not found" });
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[AsrProxy] Request error: {ex.Message}");
+                await WriteJsonAsync(ctx, HttpStatusCode.InternalServerError, new { error = ex.Message });
+            }
+        }
+
+        private async Task HandleOptionsAsync(HttpListenerContext ctx)
+        {
+            ctx.Response.StatusCode = 200;
+            ctx.Response.Headers.Add("Access-Control-Allow-Origin", "*");
+            ctx.Response.Headers.Add("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
+            ctx.Response.Headers.Add("Access-Control-Allow-Headers", "Content-Type, Authorization");
+            ctx.Response.Close();
+        }
+
+        private async Task HandleHealthAsync(HttpListenerContext ctx)
+        {
+            await WriteJsonAsync(ctx, HttpStatusCode.OK, new { status = "ok" });
+        }
+
+        private async Task HandleChatCompletionsAsync(HttpListenerContext ctx, CancellationToken ct)
+        {
+            string body = await ReadBodyAsync(ctx.Request);
+            JsonNode? json = JsonNode.Parse(body);
+
+            if (json?["messages"] is not JsonArray messages)
+            {
+                await WriteJsonAsync(ctx, HttpStatusCode.BadRequest, new { error = "Missing 'messages' array" });
+                return;
+            }
+
+            // ASR forwarding: transcribe audio payloads in place.
+            AsrReplaceResult asrResult = await LlamaAsrTranscriber.ReplaceAudioWithTranscriptsAsync(messages, ct);
+            if (!asrResult.Success)
+            {
+                Logger.Log($"[AsrProxy] ASR replacement failed: {asrResult.Error}");
+                await WriteJsonAsync(ctx, HttpStatusCode.BadGateway, new { error = asrResult.Error });
+                return;
+            }
+
+            // Forward the modified request to the llama-server.
+            JsonObject forward = (JsonObject)json.DeepClone();
+            forward["messages"] = messages;
+
+            string jsonForward = forward.ToJsonString();
+            using var content = new StringContent(jsonForward, Encoding.UTF8, "application/json");
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"{TargetBaseUrl}/v1/chat/completions")
+            {
+                Content = content
+            };
+
+            // Pass through Authorization header if present.
+            string? auth = ctx.Request.Headers["Authorization"];
+            if (!string.IsNullOrWhiteSpace(auth))
+            {
+                request.Headers.TryAddWithoutValidation("Authorization", auth);
+            }
+
+            using HttpResponseMessage response = await _httpClient.SendAsync(request, ct);
+
+            // 1:1 response pass-through.
+            byte[] responseBody = await response.Content.ReadAsByteArrayAsync(ct);
+            ctx.Response.StatusCode = (int)response.StatusCode;
+            ctx.Response.ContentType = response.Content.Headers.ContentType?.ToString() ?? "application/json";
+            foreach (var header in response.Content.Headers)
+            {
+                ctx.Response.Headers[header.Key] = string.Join(", ", header.Value);
+            }
+
+            await ctx.Response.OutputStream.WriteAsync(responseBody, ct);
+            ctx.Response.Close();
+        }
+
+        private static async Task<string> ReadBodyAsync(HttpListenerRequest request)
+        {
+            using var reader = new StreamReader(request.InputStream, request.ContentEncoding);
+            return await reader.ReadToEndAsync();
+        }
+
+        private static async Task WriteJsonAsync(HttpListenerContext ctx, HttpStatusCode status, object obj)
+        {
+            ctx.Response.StatusCode = (int)status;
+            ctx.Response.ContentType = "application/json";
+            string json = JsonSerializer.Serialize(obj);
+            byte[] bytes = Encoding.UTF8.GetBytes(json);
+            await ctx.Response.OutputStream.WriteAsync(bytes, 0, bytes.Length);
+            ctx.Response.Close();
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+
+            Stop();
+            _cts.Dispose();
+            _listener.Close();
+            _httpClient.Dispose();
+        }
+    }
+}

@@ -19,6 +19,7 @@ namespace FormsSystemStatsWidget.Forms
     public partial class WindowWidget
     {
         private const int DefaultAsrPort = 7023;
+        private const int DefaultAsrProxyPort = 9000;
         private const int AsrStartupTimeoutSeconds = 120;
 
         private Process? _asrServerProcess;
@@ -38,6 +39,12 @@ namespace FormsSystemStatsWidget.Forms
         private ToolStripMenuItem? _menuAsrLoadAttach;
         private ToolStripMenuItem? _menuAsrKill;
         private ToolStripMenuItem? _menuAsrForwarding;
+
+        // OpenAI proxy (pure OpenAI-to-OpenAI gateway with ASR forwarding,
+        // no Ollama API translation).
+        private AsrProxyServer? _asrProxyServer;
+        private ToolStripMenuItem? _menuAsrProxy;
+        private ToolStripTextBox? _boxAsrProxyPort;
 
         // ------------------------------------------------------------------
         // Menu construction (built in code, same pattern as the OnnxGenai submenus)
@@ -108,6 +115,27 @@ namespace FormsSystemStatsWidget.Forms
                 ToolTipText = "Transcribe audio payloads of chat requests via the ASR server before forwarding them to the main model. Applied when the Ollama bridge route is enabled."
             };
 
+            // OpenAI proxy: pure OpenAI-to-OpenAI gateway with ASR forwarding,
+            // no Ollama API translation. Clients connect to this port instead
+            // of the Ollama bridge (11434) when they want the OpenAI wire format.
+            this._boxAsrProxyPort = new ToolStripTextBox
+            {
+                Size = new Size(70, 23),
+                Text = DefaultAsrProxyPort.ToString(CultureInfo.InvariantCulture),
+                ToolTipText = "Port of the OpenAI-compatible proxy with ASR forwarding. Clients POST /v1/chat/completions here; audio is transcribed, the rest is passed through to the llama-server."
+            };
+            this._boxAsrProxyPort.KeyDown += this.BoxAsrProxyPort_KeyDown;
+
+            var proxyPortMenu = new ToolStripMenuItem("Proxy Port");
+            proxyPortMenu.DropDownItems.Add(this._boxAsrProxyPort);
+
+            this._menuAsrProxy = new ToolStripMenuItem("Start OpenAI Proxy")
+            {
+                ToolTipText = "Starts a pure OpenAI-to-OpenAI proxy on the proxy port: audio payloads are transcribed via the ASR server, everything else is forwarded 1:1 to the llama-server. No Ollama API translation."
+            };
+            this._menuAsrProxy.Click += this.AsrProxyToggle_Click;
+            this._menuAsrProxy.Click += this.CheckableMenuItemClicked_KeepMenuOpen;
+
             this._menuAsrHost = new ToolStripMenuItem("🎙️ Audio (ASR)")
             {
                 Name = "toolStripMenuItem_audioAsr",
@@ -121,6 +149,8 @@ namespace FormsSystemStatsWidget.Forms
                 this._menuAsrLoadAttach,
                 this._menuAsrKill,
                 this._menuAsrForwarding,
+                proxyPortMenu,
+                this._menuAsrProxy,
             });
 
             // Place the ASR group right behind the ONNX-Genai entry.
@@ -162,6 +192,7 @@ namespace FormsSystemStatsWidget.Forms
                 this._boxAsrPort.Text = this._persistentSettings.AsrPort.ToString(CultureInfo.InvariantCulture);
                 this._boxAsrExtraArgs.Text = this._persistentSettings.AsrExtraArgs;
                 this._menuAsrForwarding.Checked = this._persistentSettings.AsrEnabled;
+                this._boxAsrProxyPort!.Text = this._persistentSettings.AsrProxyPort.ToString(CultureInfo.InvariantCulture);
             }
             finally
             {
@@ -180,6 +211,7 @@ namespace FormsSystemStatsWidget.Forms
             this._persistentSettings.AsrPort = this.GetAsrPortFromUi();
             this._persistentSettings.AsrExtraArgs = this._boxAsrExtraArgs?.Text ?? string.Empty;
             this._persistentSettings.AsrEnabled = this._menuAsrForwarding?.Checked == true;
+            this._persistentSettings.AsrProxyPort = this.GetAsrProxyPortFromUi();
             this.SavePersistentSettings();
         }
 
@@ -274,6 +306,93 @@ namespace FormsSystemStatsWidget.Forms
                 Logger.Log($"[Asr] Kill failed: {ex.Message}");
             }
             // No ContextMenuStrip.Close() here either - keep the menu open.
+        }
+
+        private void BoxAsrProxyPort_KeyDown(object? sender, KeyEventArgs e)
+        {
+            if (e.KeyCode != Keys.Enter)
+            {
+                return;
+            }
+
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+
+            if (!int.TryParse(this._boxAsrProxyPort?.Text?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int port) || port is <= 0 or > 65535)
+            {
+                this._boxAsrProxyPort!.Text = DefaultAsrProxyPort.ToString(CultureInfo.InvariantCulture);
+                return;
+            }
+
+            this._boxAsrProxyPort!.Text = port.ToString(CultureInfo.InvariantCulture);
+
+            // Restart the proxy if it is running, so the new port takes effect.
+            if (this._asrProxyServer is not null)
+            {
+                this.RestartAsrProxyServer();
+            }
+        }
+
+        private void AsrProxyToggle_Click(object? sender, EventArgs e)
+        {
+            if (this._asrProxyServer is not null)
+            {
+                this.StopAsrProxyServer();
+            }
+            else
+            {
+                this.StartAsrProxyServer();
+            }
+        }
+
+        private void StartAsrProxyServer()
+        {
+            int port = this.GetAsrProxyPortFromUi();
+            if (port is <= 0 or > 65535)
+            {
+                Logger.Log($"[AsrProxy] Invalid proxy port '{this._boxAsrProxyPort?.Text}'; using default {DefaultAsrProxyPort}.");
+                port = DefaultAsrProxyPort;
+            }
+
+            try
+            {
+                this._asrProxyServer = new AsrProxyServer(port, "http://localhost:8080");
+                this._menuAsrProxy!.Text = "Stop OpenAI Proxy";
+                Logger.Log($"[AsrProxy] OpenAI proxy started on http://localhost:{port} (target: llama-server 8080).");
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[AsrProxy] Failed to start: {ex.Message}");
+                _ = MessageBox.Show(this, $"OpenAI proxy failed to start:{Environment.NewLine}{ex.Message}", "ASR Proxy", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void StopAsrProxyServer()
+        {
+            try
+            {
+                this._asrProxyServer?.Dispose();
+            }
+            catch
+            {
+            }
+
+            this._asrProxyServer = null;
+            this._menuAsrProxy!.Text = "Start OpenAI Proxy";
+            Logger.Log("[AsrProxy] OpenAI proxy stopped.");
+        }
+
+        private void RestartAsrProxyServer()
+        {
+            this.StopAsrProxyServer();
+            this.StartAsrProxyServer();
+        }
+
+        private int GetAsrProxyPortFromUi()
+        {
+            return int.TryParse(this._boxAsrProxyPort?.Text?.Trim(), out int port) && port is > 0 and <= 65535
+                ? port
+                : DefaultAsrProxyPort;
         }
 
         /// <summary>

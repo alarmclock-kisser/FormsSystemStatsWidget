@@ -1016,6 +1016,12 @@ namespace FormsSystemStatsWidget.Forms
             try { this.Gpu2?.Dispose(); } catch { }
             try { this._barToolTip?.Dispose(); } catch { }
             this._barToolTip = null;
+
+            // ASR proxy cleanup.
+            this.StopAsrProxyServer();
+
+            // ASR server process cleanup.
+            this.StopTrackedAsrServerProcess();
         }
 
         protected override void WndProc(ref Message m)

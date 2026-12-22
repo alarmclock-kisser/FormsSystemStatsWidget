@@ -86,6 +86,7 @@ namespace FormsSystemStatsWidget.Forms
         public string AsrModel { get; set; } = string.Empty;
         public int AsrPort { get; set; } = 7023;
         public string AsrExtraArgs { get; set; } = string.Empty;
+        public int AsrProxyPort { get; set; } = 9000;
         public string AdditionalLoadArgs { get; set; } = "--mlock -t 4 -tb 4";
         public Point WidgetPosition { get; set; } = new(0, 0);
         public int WidgetMonitorId { get; set; } = 0;
