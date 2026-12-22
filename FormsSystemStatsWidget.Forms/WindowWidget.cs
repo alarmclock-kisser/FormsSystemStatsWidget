@@ -1990,24 +1990,34 @@ namespace FormsSystemStatsWidget.Forms
         private const int MaxClientHeightPadPx = 12;
 
         /// <summary>
-        /// Passt die Client-Höhe an die tatsächliche Content-Tiefe an: unterste
-        /// Kante aller sichtbaren Controls (inkl. AutoSize-Labels, dynamischer
-        /// Gradient-Balken und der darunterliegenden Watts/VRAM-Textzeilen)
+        /// Passt die Client-Höhe an die tatsächliche Content-Tiefe an: Ende der
+        /// letzten sichtbaren Ladeleiste (GPU2 bei Dual-GPU, GPU1 bei Single)
         /// plus minimales Padding. Ersetzt die starren 271/223-Konstanten, die
         /// bei FixedToolWindow-Caption-Puffern, Font-Skalierung und DPI
         /// deutlich zu lang wurden (doppeltes "Kinn" unter den Balken).
         /// </summary>
         private int CalculateDesiredClientHeight()
         {
-            int contentBottom = 0;
+            int contentBottom = this.progressBar_ram.Bottom;
+            if (this._progVram.Visible)
+            {
+                contentBottom = Math.Max(contentBottom, this._progVram.Bottom);
+            }
+
+            if (this._progVram2.Visible)
+            {
+                contentBottom = Math.Max(contentBottom, this._progVram2.Bottom);
+            }
+
+            // AutoSize-Labels (TopTasks, Routing-Info) mitzählen, sonst wächst
+            // das Widget wieder über deren Ende hinaus.
             foreach (Control control in this.Controls)
             {
-                if (!control.Visible)
+                if (control is Label { AutoSize: true, Visible: true } label &&
+                    (ReferenceEquals(label, this.label_topTasksList) || ReferenceEquals(label, this.label_routingPortsInfo)))
                 {
-                    continue;
+                    contentBottom = Math.Max(contentBottom, label.Bottom);
                 }
-
-                contentBottom = Math.Max(contentBottom, control.Bottom);
             }
 
             return contentBottom + MaxClientHeightPadPx;
@@ -2022,15 +2032,15 @@ namespace FormsSystemStatsWidget.Forms
             this.label_gpuVram2.Visible = hasSecondGpu;
             this._progVram2?.Visible = hasSecondGpu;
 
+            int clientHeight = this.CalculateDesiredClientHeight();
+            this.ClientSize = new Size(this.ClientSize.Width, clientHeight);
+
             // (b) Im borderless-Modus (FormBorderStyle.None) gibt es keine
             // Caption und keinen Rahmen — dann ist die Fenstergröße = Client-
             // größe. Der +39-Puffer (FixedToolWindow-Caption) passt nur ins
             // With-Handle-Bild und ließ das Widget nach unten über die
             // Inhaltsladebalken hinauswachsen.
             bool borderless = this.FormBorderStyle == FormBorderStyle.None;
-            int clientHeight = this.CalculateDesiredClientHeight();
-            this.ClientSize = new Size(this.ClientSize.Width, clientHeight);
-
             Size windowSize = borderless
                 ? new Size(240, clientHeight)
                 : new Size(256, clientHeight + 39);
