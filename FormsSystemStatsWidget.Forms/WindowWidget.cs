@@ -15,8 +15,6 @@ namespace FormsSystemStatsWidget.Forms
     [SupportedOSPlatform("windows")]
     public partial class WindowWidget : Form
     {
-        private const int MultiGpuClientHeight = 271;
-        private const int SingleGpuClientHeight = 223;
         private const long MetricsDirectoryQuotaBytes = 100L * 1024L * 1024L;
         private const long MetricsCurrentFileSoftQuotaBytes = 96L * 1024L * 1024L;
         private const int MetricsQuotaCheckSampleCount = 30;
@@ -1985,6 +1983,46 @@ namespace FormsSystemStatsWidget.Forms
         /// </summary>
         private bool IsDragAnywhereEnabled => this._noWindowHandleEnabled || this._clickThroughEnabled;
 
+        // Kinn-Schwelle: Balken-Ende (Bottom) + max. zulässiger Rest-Puffer bis
+        // zum Client-Footer. Größer als das, dann hängt das Fenster ein "Kinn"
+        // unter der letzten Ladeleiste (z.B. Release 88 mit FixedToolWindow-
+        // Caption-Puffer oder Font-Skalierung).
+        private const int MaxClientHeightPadPx = 12;
+
+        /// <summary>
+        /// Passt die Client-Höhe an die tatsächliche Content-Tiefe an: Ende der
+        /// letzten sichtbaren Ladeleiste (GPU2 bei Dual-GPU, GPU1 bei Single)
+        /// plus minimales Padding. Ersetzt die starren 271/223-Konstanten, die
+        /// bei FixedToolWindow-Caption-Puffern, Font-Skalierung und DPI
+        /// deutlich zu lang wurden (doppeltes "Kinn" unter den Balken).
+        /// </summary>
+        private int CalculateDesiredClientHeight()
+        {
+            int contentBottom = this.progressBar_ram.Bottom;
+            if (this._progVram.Visible)
+            {
+                contentBottom = Math.Max(contentBottom, this._progVram.Bottom);
+            }
+
+            if (this._progVram2.Visible)
+            {
+                contentBottom = Math.Max(contentBottom, this._progVram2.Bottom);
+            }
+
+            // AutoSize-Labels (TopTasks, Routing-Info) mitzählen, sonst wächst
+            // das Widget wieder über deren Ende hinaus.
+            foreach (Control control in this.Controls)
+            {
+                if (control is Label { AutoSize: true, Visible: true } label &&
+                    (ReferenceEquals(label, this.label_topTasksList) || ReferenceEquals(label, this.label_routingPortsInfo)))
+                {
+                    contentBottom = Math.Max(contentBottom, label.Bottom);
+                }
+            }
+
+            return contentBottom + MaxClientHeightPadPx;
+        }
+
         private void ApplyGpuLayout()
         {
             bool hasSecondGpu = this.Gpu2 != null;
@@ -1994,14 +2032,14 @@ namespace FormsSystemStatsWidget.Forms
             this.label_gpuVram2.Visible = hasSecondGpu;
             this._progVram2?.Visible = hasSecondGpu;
 
-            int clientHeight = hasSecondGpu ? MultiGpuClientHeight : SingleGpuClientHeight;
+            int clientHeight = this.CalculateDesiredClientHeight();
             this.ClientSize = new Size(this.ClientSize.Width, clientHeight);
 
             // (b) Im borderless-Modus (FormBorderStyle.None) gibt es keine
             // Caption und keinen Rahmen — dann ist die Fenstergröße = Client-
-            // größe. Der alte +39-Puffer (FixedToolWindow-Caption) passt nur
-            // ins With-Handle-Bild und ließ das Widget nach unten/rechts
-            // über die Inhaltsladebalken hinauswachsen.
+            // größe. Der +39-Puffer (FixedToolWindow-Caption) passt nur ins
+            // With-Handle-Bild und ließ das Widget nach unten über die
+            // Inhaltsladebalken hinauswachsen.
             bool borderless = this.FormBorderStyle == FormBorderStyle.None;
             Size windowSize = borderless
                 ? new Size(240, clientHeight)
