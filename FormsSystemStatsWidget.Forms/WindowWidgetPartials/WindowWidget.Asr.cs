@@ -24,6 +24,13 @@ namespace FormsSystemStatsWidget.Forms
         private Process? _asrServerProcess;
         private bool _suppressAsrSettingsSave;
 
+        /// <summary>
+        /// Set while the ASR load flow enables the bridge route programmatically:
+        /// suppresses the ContextMenuStrip close inside EnableBridgeRouteAsync so
+        /// clicking an ASR sub-item does not collapse the menu.
+        /// </summary>
+        private volatile bool _suppressBridgeMenuCloseForAsr;
+
         private ToolStripMenuItem? _menuAsrHost;
         private ToolStripComboBox? _comboAsrModels;
         private ToolStripTextBox? _boxAsrPort;
@@ -86,6 +93,14 @@ namespace FormsSystemStatsWidget.Forms
                 ToolTipText = "Stops the ASR server process started by the widget. An externally attached server is only detached."
             };
             this._menuAsrKill.Click += this.AsrKill_Click;
+
+            // Keep-open: action items (no CheckOnClick) would otherwise close
+            // the context menu on ItemClicked. The generic WireMenuItemsKeepOpen
+            // pass (run after BuildAsrSubMenu) already wires the host dropdown's
+            // Closing and the checkable forwarding toggle; these two only need
+            // the click-side depth bump.
+            this._menuAsrLoadAttach.Click += this.CheckableMenuItemClicked_KeepMenuOpen;
+            this._menuAsrKill.Click += this.CheckableMenuItemClicked_KeepMenuOpen;
 
             this._menuAsrForwarding = new ToolStripMenuItem("ASR Audio Forwarding", null, this.AsrForwarding_CheckedChanged)
             {
@@ -223,6 +238,13 @@ namespace FormsSystemStatsWidget.Forms
                 Logger.Log(ok
                     ? "[Asr] Load/Attach finished: ASR server ready."
                     : "[Asr] Load/Attach finished: no ASR server available.");
+
+                if (ok)
+                {
+                    // A loaded ASR server is only useful through the bridge: make
+                    // sure audio forwarding and the Ollama bridge route are on.
+                    await this.EnableBridgeForAsrAsync();
+                }
             }
             catch (Exception ex)
             {
@@ -232,7 +254,8 @@ namespace FormsSystemStatsWidget.Forms
             finally
             {
                 this.Cursor = cur;
-                this.ContextMenuStrip?.Close();
+                // No ContextMenuStrip.Close() here: clicking an ASR sub-item must
+                // not collapse the menu (keep-open wiring above).
             }
         }
 
@@ -250,9 +273,44 @@ namespace FormsSystemStatsWidget.Forms
             {
                 Logger.Log($"[Asr] Kill failed: {ex.Message}");
             }
+            // No ContextMenuStrip.Close() here either - keep the menu open.
+        }
+
+        /// <summary>
+        /// Turns on the Ollama bridge route for a freshly loaded/attached ASR
+        /// server: checks "ASR Audio Forwarding" and, when the bridge is not
+        /// running yet, enables it. The context menu stays open (the bridge
+        /// enable path normally closes it for manual clicks).
+        /// </summary>
+        private async Task EnableBridgeForAsrAsync()
+        {
+            if (this._menuAsrForwarding != null && this._menuAsrForwarding.Checked != true)
+            {
+                this._menuAsrForwarding.Checked = true; // persists via SaveAsrSettings
+            }
+
+            var item = this.rerouteAPILlamacppOllamaToolStripMenuItem;
+            if (item.Checked)
+            {
+                return;
+            }
+
+            // Drive the bridge enable directly instead of via the CheckedChanged
+            // event: the event handler is async-void and would close the context
+            // menu (suppressed here anyway) - calling it synchronously keeps the
+            // menu open and lets us await the outcome deterministically.
+            item.CheckedChanged -= this.rerouteAPILlamacppOllamaToolStripMenuItem_CheckedChanged;
+            item.Checked = true;
+            item.CheckedChanged += this.rerouteAPILlamacppOllamaToolStripMenuItem_CheckedChanged;
+
+            this._suppressBridgeMenuCloseForAsr = true;
+            try
+            {
+                await this.EnableBridgeRouteAsync(item);
+            }
             finally
             {
-                this.ContextMenuStrip?.Close();
+                this._suppressBridgeMenuCloseForAsr = false;
             }
         }
 

@@ -199,7 +199,10 @@ namespace FormsSystemStatsWidget.Forms
 
             bool isStarted = await LlamaOllamaBridge.StartAsync(apiUrl, llamaPort, ollamaPort);
             this.Cursor = cur;
-            this.ContextMenuStrip?.Close();
+            if (!this._suppressBridgeMenuCloseForAsr)
+            {
+                this.ContextMenuStrip?.Close();
+            }
 
             if (isStarted)
             {
