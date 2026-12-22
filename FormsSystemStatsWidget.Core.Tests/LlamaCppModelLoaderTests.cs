@@ -357,6 +357,20 @@ public sealed class LlamaCppModelLoaderTests : IDisposable
     }
 
     [TestMethod]
+    public void DetectAsrKind_Lfm3Family_IsLfm3()
+    {
+        Assert.AreEqual(AsrModelKind.Lfm3, LlamaCppModelLoader.DetectAsrKind("LFM3-Audio-2B-Q4_K_M"));
+        Assert.AreEqual(AsrModelKind.Lfm3, LlamaCppModelLoader.DetectAsrKind("lfm3-audio-2b"));
+        // LFM3-Omni matches both LFM3 and Omni; the LFM3 keyword wins.
+        Assert.AreEqual(AsrModelKind.Lfm3, LlamaCppModelLoader.DetectAsrKind("LFM3-Omni-2B"));
+        Assert.AreEqual(AsrModelKind.Lfm3, LlamaCppModelLoader.DetectAsrKind("lfm3_omni_2b-q4"));
+        // A plain LFM3 text model must not be classified as audio.
+        Assert.AreEqual(AsrModelKind.None, LlamaCppModelLoader.DetectAsrKind("LFM3-1.7B-Q4_K_M"));
+        // Omni models without the LFM3 marker keep the mtmd route.
+        Assert.AreEqual(AsrModelKind.OmniMtmd, LlamaCppModelLoader.DetectAsrKind("Qwen3-Omni-30B"));
+    }
+
+    [TestMethod]
     public void DetectAsrKind_GenericAudioKeyword_DefaultsToWhisper()
     {
         Assert.AreEqual(AsrModelKind.Whisper, LlamaCppModelLoader.DetectAsrKind("my-audio-model"));
@@ -423,6 +437,22 @@ public sealed class LlamaCppModelLoaderTests : IDisposable
         StringAssert.Contains(command!, "-c 8192");
         StringAssert.Contains(command!, "--mmproj");
         StringAssert.Contains(command!, "mmproj-F16.gguf");
+    }
+
+    [TestMethod]
+    public void GetAsrModelLoadCommand_Lfm3_UsesLargerContext()
+    {
+        string root = Path.Combine(_modelsDir, "lfm3-cmd");
+        Directory.CreateDirectory(root);
+        File.WriteAllBytes(Path.Combine(root, "LFM3-Audio-2B-Q4_K_M.gguf"), []);
+        File.WriteAllBytes(Path.Combine(root, "mmproj-LFM3-Audio-2B-Q8_0.gguf"), []);
+
+        string? command = LlamaCppModelLoader.GetAsrModelLoadCommand("LFM3-Audio-2B-Q4_K_M", 7023);
+
+        Assert.IsNotNull(command);
+        StringAssert.Contains(command!, "-c 8192");
+        StringAssert.Contains(command!, "--mmproj");
+        StringAssert.Contains(command!, "mmproj-LFM3-Audio-2B-Q8_0.gguf");
     }
 
     [TestMethod]

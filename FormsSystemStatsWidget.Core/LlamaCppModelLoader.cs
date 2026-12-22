@@ -27,6 +27,13 @@ namespace FormsSystemStatsWidget.Core
         /// Transcribed via chat completions with an audio content part; may need an mmproj.
         /// </summary>
         OmniMtmd = 2,
+
+        /// <summary>
+        /// LFM3 audio family (LFM3-Audio, LFM3-Omni). Transcribed via a chat completion
+        /// whose prompt is the documented system instruction plus the &lt;__media__&gt;
+        /// audio placeholder tag (see the LiquidAI LFM3-Audio-2B model card).
+        /// </summary>
+        Lfm3 = 3,
     }
 
     public sealed class LlamaModel
@@ -62,6 +69,10 @@ namespace FormsSystemStatsWidget.Core
         [GeneratedRegex(@"(?i)mmproj.*\.gguf$")]
         private static partial Regex MmprojRegex();
 
+        /// <summary>LFM3 audio-family keywords: LFM3-Audio, LFM3-Omni, lfm3-audio.</summary>
+        [GeneratedRegex(@"(?i)lfm3[-_. ]?(audio|omni)")]
+        private static partial Regex AsrLfm3Regex();
+
         /// <summary>Omni/audio-LLM keywords (mtmd path): Qwen-Omni, Kimi-Audio, Ultravox, Voxtral.</summary>
         [GeneratedRegex(@"(?i)omni|ultravox|voxtral|kimi[-_. ]?audio")]
         private static partial Regex AsrOmniRegex();
@@ -76,11 +87,17 @@ namespace FormsSystemStatsWidget.Core
 
         /// <summary>
         /// Detects the ASR model kind from the model name and/or its root folder name.
-        /// Omni keywords win over Whisper keywords; generic audio keywords default to Whisper.
+        /// LFM3 keywords win over Omni (LFM3-Omni matches both), Omni over Whisper;
+        /// generic audio keywords default to Whisper.
         /// </summary>
         internal static AsrModelKind DetectAsrKind(string? modelName, string? rootDirName = null)
         {
             string haystack = string.Join(' ', rootDirName ?? string.Empty, modelName ?? string.Empty);
+            if (AsrLfm3Regex().IsMatch(haystack))
+            {
+                return AsrModelKind.Lfm3;
+            }
+
             if (AsrOmniRegex().IsMatch(haystack))
             {
                 return AsrModelKind.OmniMtmd;
@@ -252,7 +269,7 @@ namespace FormsSystemStatsWidget.Core
             _ = sb.Append($"--alias \"{model.Name}\" ");
             _ = sb.Append($"--port {port} ");
             _ = sb.Append("-ngl 99 ");
-            _ = sb.Append($"-c {(model.AsrKind == AsrModelKind.OmniMtmd ? 8192 : 4096)} ");
+            _ = sb.Append($"-c {(model.AsrKind is AsrModelKind.OmniMtmd or AsrModelKind.Lfm3 ? 8192 : 4096)} ");
             _ = sb.Append("-b 512 ");
             if (model.MmprojFilePath != null)
             {

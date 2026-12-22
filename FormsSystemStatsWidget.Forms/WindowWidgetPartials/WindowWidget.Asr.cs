@@ -282,6 +282,7 @@ namespace FormsSystemStatsWidget.Forms
             else
             {
                 LlamaAsrTranscriber.AsrPort = 0;
+                LlamaAsrTranscriber.AsrModelFamily = null;
                 Logger.Log("[Asr] Audio forwarding disabled; audio payloads will be stripped as before.");
             }
         }
@@ -308,6 +309,7 @@ namespace FormsSystemStatsWidget.Forms
             {
                 Logger.Log($"[Asr] ASR server already listening on port {port} - attaching (no new process started).");
                 LlamaAsrTranscriber.AsrPort = port;
+                LlamaAsrTranscriber.AsrModelFamily = this.DetectAttachedAsrModelFamily();
                 return true;
             }
 
@@ -358,6 +360,7 @@ namespace FormsSystemStatsWidget.Forms
                 if (await LlamaAsrTranscriber.IsServerReachableAsync(port))
                 {
                     LlamaAsrTranscriber.AsrPort = port;
+                    LlamaAsrTranscriber.AsrModelFamily = WindowWidget.GetAsrModelFamily(modelId);
                     Logger.Log($"[Asr] ASR server is up on port {port} after ~{elapsed}s.");
                     return true;
                 }
@@ -384,6 +387,7 @@ namespace FormsSystemStatsWidget.Forms
             if (this._menuAsrForwarding?.Checked != true)
             {
                 LlamaAsrTranscriber.AsrPort = 0;
+                LlamaAsrTranscriber.AsrModelFamily = null;
                 Logger.Log("[Asr] Bridge enabled with ASR forwarding toggled off - audio payloads will be stripped as before.");
                 return;
             }
@@ -392,9 +396,28 @@ namespace FormsSystemStatsWidget.Forms
             if (!ok)
             {
                 LlamaAsrTranscriber.AsrPort = 0;
+                LlamaAsrTranscriber.AsrModelFamily = null;
                 Logger.Log("[Asr] Bridge enabled without a reachable ASR server (soft): text chat keeps working; audio requests will be rejected until an ASR server is up.");
             }
         }
+
+        /// <summary>
+        /// Family string for the transcriber, derived from the detected ASR kind of the
+        /// selected model. Currently only "lfm3" changes routing (media-tag prompt);
+        /// everything else (whisper, omni) uses the generic routes.
+        /// </summary>
+        internal static string? GetAsrModelFamily(string? modelId) =>
+            LlamaCppModelLoader.GetModel(modelId ?? string.Empty)?.AsrKind == AsrModelKind.Lfm3
+                ? "lfm3"
+                : null;
+
+        /// <summary>
+        /// Best-effort family detection for an externally attached server: the model
+        /// identity comes from the selected combo entry (the folder scan knows the
+        /// same GGUFs whether or not this widget started the server).
+        /// </summary>
+        private string? DetectAttachedAsrModelFamily() =>
+            WindowWidget.GetAsrModelFamily(this._comboAsrModels?.SelectedItem as string);
 
         private void StartAsrServerProcess(string fullCommand)
         {

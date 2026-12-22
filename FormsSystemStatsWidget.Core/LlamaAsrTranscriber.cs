@@ -46,6 +46,19 @@ namespace FormsSystemStatsWidget.Core
         public const string ChatFallbackPrompt =
             "Transcribe the audio verbatim. Output only the transcription: no commentary, no quotes, no language hints.";
 
+        /// <summary>
+        /// Prompt for the LFM3 audio family: the documented ASR system instruction
+        /// followed by the &lt;__media__&gt; placeholder tag that the llama.cpp chat
+        /// template expands to the audio embedding (see the LFM3-Audio-2B model card).
+        /// </summary>
+        public const string Lfm3Prompt = "Perform ASR in <lang>.";
+
+        /// <summary>
+        /// ASR model family override ("lfm3" for the LFM3 audio family). Set by the
+        /// widget from the detected <see cref="AsrModelKind"/> of the loaded model.
+        /// </summary>
+        public static string? AsrModelFamily { get; set; }
+
         /// <summary>Port of the ASR llama-server instance. 0 (or negative) disables audio forwarding.</summary>
         public static int AsrPort { get; set; }
 
@@ -407,13 +420,26 @@ namespace FormsSystemStatsWidget.Core
         // ------------------------------------------------------------------
 
         /// <summary>
-        /// Transcribes one payload: /v1/audio/transcriptions first (Whisper-family),
-        /// falling back to a non-streaming chat completion with the audio content part
-        /// (mtmd Omni models). Returns null when both routes fail.
+        /// Transcribes one payload. LFM3 audio models go straight to the documented
+        /// media-tag route; everything else tries /v1/audio/transcriptions first
+        /// (Whisper-family), then falls back to a non-streaming chat completion with
+        /// the audio content part (mtmd Omni models). Returns null when all routes fail.
         /// </summary>
         public static async Task<string?> TranscribeAsync(AsrAudioPayload audio, CancellationToken ct = default)
         {
             Logger.Log($"[AsrBridge] Transcribing {audio} via {AsrBaseUrl} ...");
+
+            if (string.Equals(AsrModelFamily, "lfm3", StringComparison.OrdinalIgnoreCase))
+            {
+                string? lfm3Text = await TryChatFallbackAsync(audio, ct, Lfm3Prompt);
+                if (!string.IsNullOrWhiteSpace(lfm3Text))
+                {
+                    LogTranscript("lfm3-media-tag", audio, lfm3Text);
+                    return lfm3Text;
+                }
+
+                Logger.Log($"[AsrBridge] LFM3 media-tag route failed for {audio}; trying generic routes.");
+            }
 
             string? text = await TryTranscriptionsEndpointAsync(audio, ct);
             if (!string.IsNullOrWhiteSpace(text))
@@ -429,7 +455,7 @@ namespace FormsSystemStatsWidget.Core
                 return text;
             }
 
-            Logger.Log($"[AsrBridge] Both transcription routes failed for {audio}.");
+            Logger.Log($"[AsrBridge] All transcription routes failed for {audio}.");
             return null;
         }
 
@@ -478,11 +504,22 @@ namespace FormsSystemStatsWidget.Core
             }
         }
 
-        private static async Task<string?> TryChatFallbackAsync(AsrAudioPayload audio, CancellationToken ct)
+        private static Task<string?> TryChatFallbackAsync(AsrAudioPayload audio, CancellationToken ct) =>
+            TryChatFallbackAsync(audio, ct, ChatFallbackPrompt);
+
+        private static async Task<string?> TryChatFallbackAsync(AsrAudioPayload audio, CancellationToken ct, string prompt)
         {
             try
             {
                 using HttpClient client = CreateClient();
+
+                // LFM3 expects the <__media__> placeholder tag in the text prompt
+                // (the chat template expands it to the audio embedding), so the audio
+                // rides in an input_audio part but the text carries the tag.
+                string textPrompt = string.Equals(prompt, Lfm3Prompt, StringComparison.Ordinal)
+                    ? prompt + " <__media__>"
+                    : prompt;
+
                 JsonObject request = new()
                 {
                     ["model"] = "asr",
@@ -495,7 +532,7 @@ namespace FormsSystemStatsWidget.Core
                             ["role"] = "user",
                             ["content"] = new JsonArray
                             {
-                                new JsonObject { ["type"] = "text", ["text"] = ChatFallbackPrompt },
+                                new JsonObject { ["type"] = "text", ["text"] = textPrompt },
                                 new JsonObject
                                 {
                                     ["type"] = "input_audio",

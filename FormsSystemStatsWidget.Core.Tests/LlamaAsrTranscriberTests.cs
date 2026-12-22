@@ -28,6 +28,7 @@ public sealed class LlamaAsrTranscriberTests
     {
         LlamaAsrTranscriber.HandlerOverrideForTest = null;
         LlamaAsrTranscriber.AsrPort = 0;
+        LlamaAsrTranscriber.AsrModelFamily = null;
     }
 
     // ------------------------------------------------------------------
@@ -249,6 +250,50 @@ public sealed class LlamaAsrTranscriberTests
             new AsrAudioPayload(Convert.FromBase64String(Base64Hello), "wav", "test"));
 
         Assert.IsNull(result);
+    }
+
+    // ------------------------------------------------------------------
+    // LFM3 media-tag route
+    // ------------------------------------------------------------------
+
+    [TestMethod]
+    public async Task Transcribe_Lfm3Family_UsesMediaTagPrompt_SkipsTranscriptionsEndpoint()
+    {
+        var handler = new RecordingHandler(_ =>
+            Json("""{"choices":[{"message":{"content":"transkript"}}]}"""));
+        LlamaAsrTranscriber.HandlerOverrideForTest = handler;
+        LlamaAsrTranscriber.AsrModelFamily = "lfm3";
+
+        string? result = await LlamaAsrTranscriber.TranscribeAsync(
+            new AsrAudioPayload(Convert.FromBase64String(Base64Hello), "wav", "test"));
+
+        Assert.AreEqual("transkript", result);
+
+        // LFM3 skips /v1/audio/transcriptions and goes straight to chat.
+        Assert.AreEqual(1, handler.Requests.Count);
+        Assert.AreEqual("/v1/chat/completions", handler.Requests[0].RequestUri!.AbsolutePath);
+        StringAssert.Contains(handler.RequestBodies[0], "Perform ASR in ");
+        StringAssert.Contains(handler.RequestBodies[0], "__media__");
+        StringAssert.Contains(handler.RequestBodies[0], "input_audio");
+    }
+
+    [TestMethod]
+    public async Task Transcribe_Lfm3Family_RouteFails_FallsBackToGenericRoutes()
+    {
+        var handler = new RecordingHandler(req =>
+            req.RequestUri!.AbsolutePath == "/v1/audio/transcriptions"
+                ? Json("""{"text":"hallo welt"}""")
+                : Json("""{"error":"boom"}""", HttpStatusCode.InternalServerError));
+        LlamaAsrTranscriber.HandlerOverrideForTest = handler;
+        LlamaAsrTranscriber.AsrModelFamily = "lfm3";
+
+        string? result = await LlamaAsrTranscriber.TranscribeAsync(
+            new AsrAudioPayload(Convert.FromBase64String(Base64Hello), "wav", "test"));
+
+        Assert.AreEqual("hallo welt", result);
+        Assert.AreEqual(2, handler.Requests.Count);
+        Assert.AreEqual("/v1/chat/completions", handler.Requests[0].RequestUri!.AbsolutePath);
+        Assert.AreEqual("/v1/audio/transcriptions", handler.Requests[1].RequestUri!.AbsolutePath);
     }
 
     // ------------------------------------------------------------------
