@@ -79,6 +79,13 @@ namespace FormsSystemStatsWidget.Forms
         public string OpenAIApiUrl { get; set; } = "";
         public int LlamaCppServerPort { get; set; } = 8080;
         public int OllamaPort { get; set; } = 11434;
+
+        // ASR front-end: second llama-server instance that transcribes audio payloads
+        // of chat requests and forwards the text to the main model via the bridge.
+        public bool AsrEnabled { get; set; } = false;
+        public string AsrModel { get; set; } = string.Empty;
+        public int AsrPort { get; set; } = 7023;
+        public string AsrExtraArgs { get; set; } = string.Empty;
         public string AdditionalLoadArgs { get; set; } = "--mlock -t 4 -tb 4";
         public Point WidgetPosition { get; set; } = new(0, 0);
         public int WidgetMonitorId { get; set; } = 0;

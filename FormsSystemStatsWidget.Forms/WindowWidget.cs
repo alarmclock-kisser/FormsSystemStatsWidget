@@ -350,6 +350,8 @@ namespace FormsSystemStatsWidget.Forms
             this.EnsureModelLoadBatsDirectory();
 
             this.BuildOnnxParameterSubmenus();
+            this.BuildAsrSubMenu();
+            this.ApplyAsrPersistentSettings();
             this.ConfigureWindowModeAndContextMenuKeepOpen();
             this.ApplyPersistentSettings();
 

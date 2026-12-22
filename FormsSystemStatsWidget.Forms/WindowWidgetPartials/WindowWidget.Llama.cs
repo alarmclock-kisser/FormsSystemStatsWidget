@@ -203,6 +203,8 @@ namespace FormsSystemStatsWidget.Forms
 
             if (isStarted)
             {
+                // ASR front-end (soft): attach or start the ASR server when forwarding is enabled.
+                await this.EnableAsrForwardingAsync();
                 this.SetRoutingInfoLabel($"Port {llamaPort} to {ollamaPort}", Color.DarkGreen, true);
                 return;
             }
@@ -232,6 +234,12 @@ namespace FormsSystemStatsWidget.Forms
         private void DisableBridgeRoute()
         {
             LlamaOllamaBridge.Stop();
+
+            // Coupled ASR shutdown: detach the transcriber and stop the ASR process
+            // when the widget started it (an externally attached server stays running).
+            LlamaAsrTranscriber.AsrPort = 0;
+            this.StopTrackedAsrServerProcess();
+
             this.SetRoutingInfoLabel("Port ----- to -----", Color.Black, false);
         }
 
@@ -1053,6 +1061,7 @@ namespace FormsSystemStatsWidget.Forms
             try
             {
                 this.StopTrackedLlamaServerProcess();
+                this.StopTrackedAsrServerProcess();
                 int? killed = WidgetStatics.KillLlamaServerProcesses();
                 Logger.Log($"[WindowWidget] Killed {killed} llama-server process(es).");
                 this.rerouteAPILlamacppOllamaToolStripMenuItem.Checked = false;

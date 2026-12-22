@@ -623,6 +623,57 @@ namespace FormsSystemStatsWidget.Core
             response.Close();
         }
 
+        /// <summary>
+        /// ASR front-end hook (runs before sanitization, which would otherwise strip audio):
+        /// when the ASR port is configured and the parsed request carries audio payloads,
+        /// transcribes them against the ASR llama-server and replaces them in place.
+        /// Proceed=false means the error was already answered and the request must stop.
+        /// </summary>
+        private static async Task<(bool Proceed, JsonNode? Node)> TranscribeAudioInParsedRequestAsync(
+            JsonNode? parsedRequest, HttpListenerResponse response, string requestId, bool openAiStyle)
+        {
+            if (!LlamaAsrTranscriber.Enabled || parsedRequest?["messages"] is not JsonArray messages ||
+                !LlamaAsrTranscriber.MessagesContainAudio(parsedRequest))
+            {
+                return (true, parsedRequest);
+            }
+
+            Logger.Log($"[LlamaBridge][#{requestId}] Audio detected in request; forwarding to ASR server (port {LlamaAsrTranscriber.AsrPort}).");
+            LlamaAgentLoopDiagnostics.LogLifecycle(
+                requestId, "AsrTranscriptionStarted", $"asr_port={LlamaAsrTranscriber.AsrPort},route={(openAiStyle ? "openai" : "ollama")}");
+
+            AsrReplaceResult asr = await LlamaAsrTranscriber.ReplaceAudioWithTranscriptsAsync(messages);
+            if (!asr.Success)
+            {
+                await SendAsrErrorAsync(response, requestId, asr.Error ?? "Audio transcription failed.", openAiStyle);
+                return (false, parsedRequest);
+            }
+
+            return (true, parsedRequest);
+        }
+
+        private static async Task SendAsrErrorAsync(HttpListenerResponse response, string requestId, string error, bool openAiStyle)
+        {
+            Logger.Log($"[LlamaBridge][#{requestId}] ASR unavailable: {error}");
+            LlamaAgentLoopDiagnostics.LogLifecycle(requestId, "AsrTranscriptionFailed", $"error={error}");
+            response.StatusCode = 503;
+            response.ContentType = "application/json; charset=utf-8";
+            byte[] body = Encoding.UTF8.GetBytes(openAiStyle
+                ? JsonSerializer.Serialize(new
+                {
+                    error = new
+                    {
+                        message = error,
+                        type = "asr_unavailable",
+                        code = "asr_unavailable"
+                    }
+                })
+                : JsonSerializer.Serialize(new { error }));
+            response.ContentLength64 = body.Length;
+            await response.OutputStream.WriteAsync(body);
+            response.Close();
+        }
+
         private static string SafeCorrelationHeader(HttpListenerRequest request, string headerName)
         {
             string? value = request.Headers[headerName];
@@ -640,6 +691,19 @@ namespace FormsSystemStatsWidget.Core
             return request.HttpMethod == method && string.Equals(request.Url?.AbsolutePath, path, StringComparison.Ordinal);
         }
 
+        private static JsonNode? TryParseJsonNode(string json)
+        {
+            try
+            {
+                return JsonNode.Parse(json);
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[LlamaBridge] ASR pre-check could not parse request body: {ex.Message}");
+                return null;
+            }
+        }
+
         private static async Task<bool> TryHandleOpenAiCompletionsAsync(HttpListenerRequest request, HttpListenerResponse response, string streamRequestId)
         {
             if (!IsEndpoint(request, "POST", "/v1/chat/completions"))
@@ -650,6 +714,24 @@ namespace FormsSystemStatsWidget.Core
             Logger.Log($"[LlamaBridge][OpenAI #{streamRequestId}] Processing OpenAI-compatible direct stream...");
             using var reader = new StreamReader(request.InputStream);
             string requestBody = await reader.ReadToEndAsync();
+
+            // ASR front-end: transcribe audio payloads before sanitization strips them.
+            if (LlamaAsrTranscriber.Enabled)
+            {
+                JsonNode? parsedRequest = TryParseJsonNode(requestBody);
+                (bool proceed, JsonNode? node) = await TranscribeAudioInParsedRequestAsync(
+                    parsedRequest, response, streamRequestId, openAiStyle: true);
+                if (!proceed)
+                {
+                    return true;
+                }
+
+                if (node is not null)
+                {
+                    requestBody = node.ToJsonString();
+                }
+            }
+
             string sanitizedBody = LlamaStreamTransformer.SanitizeIncomingRequest(
                 requestBody, _modelFamily, _detectedNumCtx,
                 UserDefinedTemperature, UserDefinedRepetitionPenalty, UserDefinedPresencePenalty,
@@ -912,6 +994,19 @@ namespace FormsSystemStatsWidget.Core
             using var reader = new StreamReader(request.InputStream);
             string body = await reader.ReadToEndAsync();
             JsonNode? ollamaReq = JsonNode.Parse(body);
+
+            // ASR front-end: transcribe audio payloads before the Ollama->OpenAI translation drops them.
+            if (LlamaAsrTranscriber.Enabled)
+            {
+                (bool proceed, JsonNode? node) = await TranscribeAudioInParsedRequestAsync(
+                    ollamaReq, response, streamRequestId, openAiStyle: false);
+                if (!proceed)
+                {
+                    return true;
+                }
+
+                ollamaReq = node;
+            }
 
             // Build messages array, handling Ollama's separate 'system' field
             var messagesArray = new JsonArray();

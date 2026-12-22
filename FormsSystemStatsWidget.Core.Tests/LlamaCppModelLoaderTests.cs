@@ -333,4 +333,114 @@ public sealed class LlamaCppModelLoaderTests : IDisposable
         Assert.AreEqual(weight, model.ModelFilePaths.Single());
         Assert.AreEqual(projector, model.MmprojFilePath);
     }
+
+    // ------------------------------------------------------------------
+    // ASR audio-model detection and load-command building
+    // ------------------------------------------------------------------
+
+    [TestMethod]
+    public void DetectAsrKind_WhisperFamily_IsWhisper()
+    {
+        Assert.AreEqual(AsrModelKind.Whisper, LlamaCppModelLoader.DetectAsrKind("ggml-whisper-large-v3-turbo"));
+        Assert.AreEqual(AsrModelKind.Whisper, LlamaCppModelLoader.DetectAsrKind("gpt-transcribe-gtts-q8"));
+        Assert.AreEqual(AsrModelKind.Whisper, LlamaCppModelLoader.DetectAsrKind("SenseVoice-Large"));
+        Assert.AreEqual(AsrModelKind.Whisper, LlamaCppModelLoader.DetectAsrKind(null, "asr-models"));
+    }
+
+    [TestMethod]
+    public void DetectAsrKind_OmniFamily_IsOmniMtmd()
+    {
+        Assert.AreEqual(AsrModelKind.OmniMtmd, LlamaCppModelLoader.DetectAsrKind("Qwen3-Omni-7B-Instruct"));
+        Assert.AreEqual(AsrModelKind.OmniMtmd, LlamaCppModelLoader.DetectAsrKind("Kimi-Audio-7B"));
+        Assert.AreEqual(AsrModelKind.OmniMtmd, LlamaCppModelLoader.DetectAsrKind("Ultravox-7B"));
+        Assert.AreEqual(AsrModelKind.OmniMtmd, LlamaCppModelLoader.DetectAsrKind("Voxtral-Mini-3B"));
+    }
+
+    [TestMethod]
+    public void DetectAsrKind_GenericAudioKeyword_DefaultsToWhisper()
+    {
+        Assert.AreEqual(AsrModelKind.Whisper, LlamaCppModelLoader.DetectAsrKind("my-audio-model"));
+        Assert.AreEqual(AsrModelKind.Whisper, LlamaCppModelLoader.DetectAsrKind("speech-recorder-x"));
+    }
+
+    [TestMethod]
+    public void DetectAsrKind_TextModel_IsNone()
+    {
+        Assert.AreEqual(AsrModelKind.None, LlamaCppModelLoader.DetectAsrKind("Qwen4-35B-A3B-UD-IQ1_M"));
+        Assert.AreEqual(AsrModelKind.None, LlamaCppModelLoader.DetectAsrKind("Llama-3.1-8B-Instruct-Q4_K_M"));
+    }
+
+    [TestMethod]
+    public void GetAudioModels_OnlyAudioModelsListed()
+    {
+        string whisperDir = Path.Combine(_modelsDir, "whisper-test");
+        string textDir = Path.Combine(_modelsDir, "text-model");
+        Directory.CreateDirectory(whisperDir);
+        Directory.CreateDirectory(textDir);
+        File.WriteAllBytes(Path.Combine(whisperDir, "ggml-whisper-large-v3.gguf"), []);
+        File.WriteAllBytes(Path.Combine(textDir, "Qwen4-35B.gguf"), []);
+
+        var audioModels = LlamaCppModelLoader.GetAudioModels();
+        var textModels = LlamaCppModelLoader.GetTextModels();
+
+        Assert.AreEqual(1, audioModels.Count);
+        Assert.AreEqual("ggml-whisper-large-v3", audioModels[0].Name);
+        Assert.AreEqual(AsrModelKind.Whisper, audioModels[0].AsrKind);
+        Assert.AreEqual(1, textModels.Count);
+        Assert.AreEqual("Qwen4-35B", textModels[0].Name);
+    }
+
+    [TestMethod]
+    public void GetAsrModelLoadCommand_Whisper_UsesDefaults()
+    {
+        string root = Path.Combine(_modelsDir, "whisper-cmd");
+        Directory.CreateDirectory(root);
+        File.WriteAllBytes(Path.Combine(root, "ggml-whisper-medium.gguf"), []);
+
+        string? command = LlamaCppModelLoader.GetAsrModelLoadCommand("ggml-whisper-medium", 7023);
+
+        Assert.IsNotNull(command);
+        StringAssert.StartsWith(command!, "llama-server ");
+        StringAssert.Contains(command!, $"-m \"{Path.Combine(root, "ggml-whisper-medium.gguf")}\"");
+        StringAssert.Contains(command!, "--port 7023");
+        StringAssert.Contains(command!, "-ngl 99");
+        StringAssert.Contains(command!, "-c 4096");
+        StringAssert.Contains(command!, "-b 512");
+        Assert.IsFalse(command!.Contains("--mmproj"), "Whisper model without mmproj must not carry one.");
+    }
+
+    [TestMethod]
+    public void GetAsrModelLoadCommand_Omni_AttachesMmprojAndLargerContext()
+    {
+        string root = Path.Combine(_modelsDir, "omni-cmd");
+        Directory.CreateDirectory(root);
+        File.WriteAllBytes(Path.Combine(root, "Qwen3-Omni-Test.gguf"), []);
+        File.WriteAllBytes(Path.Combine(root, "mmproj-F16.gguf"), []);
+
+        string? command = LlamaCppModelLoader.GetAsrModelLoadCommand("Qwen3-Omni-Test", 7023);
+
+        Assert.IsNotNull(command);
+        StringAssert.Contains(command!, "-c 8192");
+        StringAssert.Contains(command!, "--mmproj");
+        StringAssert.Contains(command!, "mmproj-F16.gguf");
+    }
+
+    [TestMethod]
+    public void GetAsrModelLoadCommand_ExtraArgs_AppendedLast()
+    {
+        string root = Path.Combine(_modelsDir, "asr-extra");
+        Directory.CreateDirectory(root);
+        File.WriteAllBytes(Path.Combine(root, "whisper-extra.gguf"), []);
+
+        string? command = LlamaCppModelLoader.GetAsrModelLoadCommand("whisper-extra", 7023, "--mlock -t 2");
+
+        Assert.IsNotNull(command);
+        StringAssert.EndsWith(command!, "--mlock -t 2");
+    }
+
+    [TestMethod]
+    public void GetAsrModelLoadCommand_UnknownModel_ReturnsNull()
+    {
+        Assert.IsNull(LlamaCppModelLoader.GetAsrModelLoadCommand("does-not-exist", 7023));
+    }
 }

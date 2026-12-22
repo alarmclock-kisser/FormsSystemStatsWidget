@@ -2,10 +2,33 @@
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text;
 using System.Text.RegularExpressions;
 
 namespace FormsSystemStatsWidget.Core
 {
+    /// <summary>
+    /// Kind of an ASR/audio model, detected from the model (or folder) name.
+    /// Drives the default llama-server flags of the ASR front-end instance.
+    /// </summary>
+    public enum AsrModelKind
+    {
+        /// <summary>Not an audio model.</summary>
+        None = 0,
+
+        /// <summary>
+        /// Pure Whisper-family transducer (whisper, gtts, mtsz, SenseVoice, SenX).
+        /// Served best via the OpenAI /v1/audio/transcriptions endpoint.
+        /// </summary>
+        Whisper = 1,
+
+        /// <summary>
+        /// Omni/audio LLM via mtmd (Qwen-Omni, Kimi-Audio, Ultravox, Voxtral, ...).
+        /// Transcribed via chat completions with an audio content part; may need an mmproj.
+        /// </summary>
+        OmniMtmd = 2,
+    }
+
     public sealed class LlamaModel
     {
         public string Name { get; init; } = string.Empty;
@@ -20,6 +43,11 @@ namespace FormsSystemStatsWidget.Core
         public string? DraftSpecType { get; init; }
         public long TotalSizeBytes { get; init; }
         public DateTime CreatedUtc { get; init; }
+
+        /// <summary>ASR kind detected from the model/folder name. None = plain text (or vision) model.</summary>
+        public AsrModelKind AsrKind { get; init; } = AsrModelKind.None;
+
+        public bool IsAsrModel => AsrKind != AsrModelKind.None;
     }
 
     public partial class LlamaCppModelLoader
@@ -33,6 +61,43 @@ namespace FormsSystemStatsWidget.Core
         /// </summary>
         [GeneratedRegex(@"(?i)mmproj.*\.gguf$")]
         private static partial Regex MmprojRegex();
+
+        /// <summary>Omni/audio-LLM keywords (mtmd path): Qwen-Omni, Kimi-Audio, Ultravox, Voxtral.</summary>
+        [GeneratedRegex(@"(?i)omni|ultravox|voxtral|kimi[-_. ]?audio")]
+        private static partial Regex AsrOmniRegex();
+
+        /// <summary>Pure Whisper-family keywords: whisper, gtts, mtsz, SenseVoice, SenX.</summary>
+        [GeneratedRegex(@"(?i)whisper|gtts|mtsz|sense[-_ ]?voice|senx")]
+        private static partial Regex AsrWhisperRegex();
+
+        /// <summary>Generic audio keywords as a last resort (ASR, audio, speech).</summary>
+        [GeneratedRegex(@"(?i)\basr\b|\baudio\b|speech")]
+        private static partial Regex AsrGenericRegex();
+
+        /// <summary>
+        /// Detects the ASR model kind from the model name and/or its root folder name.
+        /// Omni keywords win over Whisper keywords; generic audio keywords default to Whisper.
+        /// </summary>
+        internal static AsrModelKind DetectAsrKind(string? modelName, string? rootDirName = null)
+        {
+            string haystack = string.Join(' ', rootDirName ?? string.Empty, modelName ?? string.Empty);
+            if (AsrOmniRegex().IsMatch(haystack))
+            {
+                return AsrModelKind.OmniMtmd;
+            }
+
+            if (AsrWhisperRegex().IsMatch(haystack))
+            {
+                return AsrModelKind.Whisper;
+            }
+
+            if (AsrGenericRegex().IsMatch(haystack))
+            {
+                return AsrModelKind.Whisper;
+            }
+
+            return AsrModelKind.None;
+        }
 
         /// <summary>
         /// Parses a trailing part pattern from a file name (without extension).
@@ -158,6 +223,49 @@ namespace FormsSystemStatsWidget.Core
                 m.ModelFilePaths.Any(p => string.Equals(p, id, StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(Path.GetFileName(p), id, StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(Path.GetFileNameWithoutExtension(p), id, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        /// <summary>All models whose name/folder indicates an audio (ASR) model.</summary>
+        public static List<LlamaModel> GetAudioModels() => GetModels().Where(m => m.IsAsrModel).ToList();
+
+        /// <summary>All non-audio models (text and vision).</summary>
+        public static List<LlamaModel> GetTextModels() => GetModels().Where(m => !m.IsAsrModel).ToList();
+
+        /// <summary>
+        /// Builds the llama-server load command for an ASR front-end instance:
+        /// per-kind defaults (context size, mmproj auto-attach, full GPU offload) plus
+        /// the caller's raw extra arguments appended last so they can override anything.
+        /// Multipart models pass the first part to -m, letting llama.cpp load the remaining splits.
+        /// Returns null when the model cannot be resolved.
+        /// </summary>
+        public static string? GetAsrModelLoadCommand(string modelId, int port, string? extraArgs = null)
+        {
+            var model = GetModel(modelId);
+            if (model == null || GetModelLoadError(model) != null)
+            {
+                return null;
+            }
+
+            var sb = new StringBuilder();
+            _ = sb.Append("llama-server ");
+            _ = sb.Append($"-m \"{model.ModelFilePaths[0]}\" ");
+            _ = sb.Append($"--alias \"{model.Name}\" ");
+            _ = sb.Append($"--port {port} ");
+            _ = sb.Append("-ngl 99 ");
+            _ = sb.Append($"-c {(model.AsrKind == AsrModelKind.OmniMtmd ? 8192 : 4096)} ");
+            _ = sb.Append("-b 512 ");
+            if (model.MmprojFilePath != null)
+            {
+                _ = sb.Append($"--mmproj \"{model.MmprojFilePath}\" ");
+            }
+
+            if (!string.IsNullOrWhiteSpace(extraArgs))
+            {
+                _ = sb.Append(extraArgs.Trim());
+                _ = sb.Append(' ');
+            }
+
+            return sb.ToString().Trim();
         }
 
         // Test seam
@@ -312,6 +420,7 @@ namespace FormsSystemStatsWidget.Core
             string? dSparkDir = null;
             string? draftModel = null;
             string? draftType = null;
+            string rootDirName = Path.GetFileName(modelRootDir);
             try
             {
                 var subDirs = Directory.GetDirectories(modelRootDir);
@@ -350,9 +459,10 @@ namespace FormsSystemStatsWidget.Core
             if (weightFiles.Count == 1)
             {
                 string path = weightFiles[0];
+                string name = Path.GetFileNameWithoutExtension(path);
                 return new LlamaModel
                 {
-                    Name = Path.GetFileNameWithoutExtension(path),
+                    Name = name,
                     ModelFilePaths = [path],
                     MmprojFilePath = mmprojFile,
                     MtpDir = mtpDir,
@@ -360,7 +470,8 @@ namespace FormsSystemStatsWidget.Core
                     DraftModelFilePath = draftModel,
                     DraftSpecType = draftType,
                     TotalSizeBytes = new FileInfo(path).Length,
-                    CreatedUtc = new FileInfo(path).CreationTimeUtc
+                    CreatedUtc = new FileInfo(path).CreationTimeUtc,
+                    AsrKind = DetectAsrKind(name, rootDirName)
                 };
             }
 
@@ -381,16 +492,18 @@ namespace FormsSystemStatsWidget.Core
                     DraftModelFilePath = draftModel,
                     DraftSpecType = draftType,
                     TotalSizeBytes = parts.Sum(f => new FileInfo(f).Length),
-                    CreatedUtc = parts.Select(f => new FileInfo(f).CreationTimeUtc).Max()
+                    CreatedUtc = parts.Select(f => new FileInfo(f).CreationTimeUtc).Max(),
+                    AsrKind = DetectAsrKind(baseName, rootDirName)
                 };
             }
 
             // No common base name across multiple weight files: fall back to biggest file
             Logger.Log($"[ModelLoader] Warning: {weightFiles.Count} weight files in '{modelRootDir}' do not form a multipart set, using biggest file only.");
             var biggest = weightFiles.OrderByDescending(f => new FileInfo(f).Length).First();
+            string biggestName = Path.GetFileNameWithoutExtension(biggest);
             return new LlamaModel
             {
-                Name = Path.GetFileNameWithoutExtension(biggest),
+                Name = biggestName,
                 ModelFilePaths = [biggest],
                 MmprojFilePath = mmprojFile,
                 MtpDir = mtpDir,
@@ -398,7 +511,8 @@ namespace FormsSystemStatsWidget.Core
                 DraftModelFilePath = draftModel,
                 DraftSpecType = draftType,
                 TotalSizeBytes = new FileInfo(biggest).Length,
-                CreatedUtc = new FileInfo(biggest).CreationTimeUtc
+                CreatedUtc = new FileInfo(biggest).CreationTimeUtc,
+                AsrKind = DetectAsrKind(biggestName, rootDirName)
             };
         }
 
