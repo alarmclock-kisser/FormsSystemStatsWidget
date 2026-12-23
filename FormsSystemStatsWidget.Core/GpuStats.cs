@@ -302,8 +302,9 @@ namespace FormsSystemStatsWidget.Core
                 }
                 else
                 {
-                    // Fallback: try Windows Native (WMI-based) detection
-                    _activeProvider = new WindowsGpuProvider();
+                    // Try Windows Performance Counters (Task Manager approach)
+                    // This works without ROCm SDK or vendor-specific tools
+                    _activeProvider = new WindowsPerfCounterGpuProvider();
                 }
 
                 return _activeProvider;
