@@ -1,0 +1,695 @@
+using System;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.Linq;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using FormsSystemStatsWidget.Core;
+
+namespace FormsSystemStatsWidget.Forms
+{
+    /// <summary>
+    /// Audio (ASR) front-end: a second llama-server instance running a small audio model.
+    /// The bridge forwards audio payloads of chat requests to this instance for
+    /// transcription and pipes the text on to the main text(+vision) model.
+    /// Hybrid lifecycle: a server already listening on the ASR port is attached,
+    /// otherwise the widget starts and tracks its own process.
+    /// </summary>
+    public partial class WindowWidget
+    {
+        private const int DefaultAsrPort = 7023;
+        private const int DefaultAsrProxyPort = 9000;
+        private const int AsrStartupTimeoutSeconds = 120;
+
+        private Process? _asrServerProcess;
+        private bool _suppressAsrSettingsSave;
+
+        /// <summary>
+        /// Set while the ASR load flow enables the bridge route programmatically:
+        /// suppresses the ContextMenuStrip close inside EnableBridgeRouteAsync so
+        /// clicking an ASR sub-item does not collapse the menu.
+        /// </summary>
+        private volatile bool _suppressBridgeMenuCloseForAsr;
+
+        private ToolStripMenuItem? _menuAsrHost;
+        private ToolStripComboBox? _comboAsrModels;
+        private ToolStripTextBox? _boxAsrPort;
+        private ToolStripTextBox? _boxAsrExtraArgs;
+        private ToolStripMenuItem? _menuAsrLoadAttach;
+        private ToolStripMenuItem? _menuAsrKill;
+        private ToolStripMenuItem? _menuAsrForwarding;
+
+        // OpenAI proxy (pure OpenAI-to-OpenAI gateway with ASR forwarding,
+        // no Ollama API translation).
+        private AsrProxyServer? _asrProxyServer;
+        private ToolStripMenuItem? _menuAsrProxy;
+        private ToolStripTextBox? _boxAsrProxyPort;
+
+        // ------------------------------------------------------------------
+        // Menu construction (built in code, same pattern as the OnnxGenai submenus)
+        // ------------------------------------------------------------------
+
+        private void BuildAsrSubMenu()
+        {
+            if (this.ContextMenuStrip == null)
+            {
+                return;
+            }
+
+            this._comboAsrModels = new ToolStripComboBox
+            {
+                Size = new Size(240, 23),
+                DropDownStyle = ComboBoxStyle.DropDown,
+                ToolTipText = "Audio (ASR) model for the front-end server. Detected from the GGUF folder by name (whisper, omni, ultravox, ...)."
+            };
+            this._comboAsrModels.SelectedIndexChanged += this.ComboAsrModels_SelectedIndexChanged;
+
+            var modelMenu = new ToolStripMenuItem("ASR Model ...");
+            modelMenu.DropDownItems.Add(this._comboAsrModels);
+
+            this._boxAsrPort = new ToolStripTextBox
+            {
+                Size = new Size(70, 23),
+                Text = DefaultAsrPort.ToString(CultureInfo.InvariantCulture),
+                ToolTipText = "Port of the ASR llama-server instance. A server already listening here is attached instead of starting a new one."
+            };
+            this._boxAsrPort.KeyDown += this.BoxAsrPort_KeyDown;
+
+            var portMenu = new ToolStripMenuItem("ASR Port");
+            portMenu.DropDownItems.Add(this._boxAsrPort);
+
+            this._boxAsrExtraArgs = new ToolStripTextBox
+            {
+                Size = new Size(260, 23),
+                ToolTipText = "Raw extra llama-server arguments for the ASR instance. Appended last, so they override the built-in defaults."
+            };
+            this._boxAsrExtraArgs.KeyDown += this.BoxAsrExtraArgs_KeyDown;
+
+            var extraArgsMenu = new ToolStripMenuItem("ASR Extra Args");
+            extraArgsMenu.DropDownItems.Add(this._boxAsrExtraArgs);
+
+            this._menuAsrLoadAttach = new ToolStripMenuItem("Load / Attach ASR Server")
+            {
+                ToolTipText = "Attaches to an ASR server already listening on the ASR port, otherwise starts a new llama-server instance with the selected ASR model."
+            };
+            this._menuAsrLoadAttach.Click += this.AsrLoadAttach_Click;
+
+            this._menuAsrKill = new ToolStripMenuItem("Kill ASR Server")
+            {
+                ToolTipText = "Stops the ASR server process started by the widget. An externally attached server is only detached."
+            };
+            this._menuAsrKill.Click += this.AsrKill_Click;
+
+            // Keep-open: action items (no CheckOnClick) would otherwise close
+            // the context menu on ItemClicked. The generic WireMenuItemsKeepOpen
+            // pass (run after BuildAsrSubMenu) already wires the host dropdown's
+            // Closing and the checkable forwarding toggle; these two only need
+            // the click-side depth bump.
+            this._menuAsrLoadAttach.Click += this.CheckableMenuItemClicked_KeepMenuOpen;
+            this._menuAsrKill.Click += this.CheckableMenuItemClicked_KeepMenuOpen;
+
+            this._menuAsrForwarding = new ToolStripMenuItem("ASR Audio Forwarding", null, this.AsrForwarding_CheckedChanged)
+            {
+                CheckOnClick = true,
+                ToolTipText = "Transcribe audio payloads of chat requests via the ASR server before forwarding them to the main model. Applied when the Ollama bridge route is enabled."
+            };
+
+            // OpenAI proxy: pure OpenAI-to-OpenAI gateway with ASR forwarding,
+            // no Ollama API translation. Clients connect to this port instead
+            // of the Ollama bridge (11434) when they want the OpenAI wire format.
+            this._boxAsrProxyPort = new ToolStripTextBox
+            {
+                Size = new Size(70, 23),
+                Text = DefaultAsrProxyPort.ToString(CultureInfo.InvariantCulture),
+                ToolTipText = "Port of the OpenAI-compatible proxy with ASR forwarding. Clients POST /v1/chat/completions here; audio is transcribed, the rest is passed through to the llama-server."
+            };
+            this._boxAsrProxyPort.KeyDown += this.BoxAsrProxyPort_KeyDown;
+
+            var proxyPortMenu = new ToolStripMenuItem("Proxy Port");
+            proxyPortMenu.DropDownItems.Add(this._boxAsrProxyPort);
+
+            this._menuAsrProxy = new ToolStripMenuItem("Start OpenAI Proxy")
+            {
+                ToolTipText = "Starts a pure OpenAI-to-OpenAI proxy on the proxy port: audio payloads are transcribed via the ASR server, everything else is forwarded 1:1 to the llama-server. No Ollama API translation."
+            };
+            this._menuAsrProxy.Click += this.AsrProxyToggle_Click;
+            this._menuAsrProxy.Click += this.CheckableMenuItemClicked_KeepMenuOpen;
+
+            this._menuAsrHost = new ToolStripMenuItem("🎙️ Audio (ASR)")
+            {
+                Name = "toolStripMenuItem_audioAsr",
+                ToolTipText = "Audio front-end: second llama-server instance transcribing audio chat requests for the main model."
+            };
+            this._menuAsrHost.DropDownItems.AddRange(new ToolStripItem[]
+            {
+                modelMenu,
+                portMenu,
+                extraArgsMenu,
+                this._menuAsrLoadAttach,
+                this._menuAsrKill,
+                this._menuAsrForwarding,
+                proxyPortMenu,
+                this._menuAsrProxy,
+            });
+
+            // Place the ASR group right behind the ONNX-Genai entry.
+            int insertIndex = this.ContextMenuStrip.Items.IndexOf(this.toolStripMenuItem_loadOnnxGenaiServer);
+            if (insertIndex >= 0)
+            {
+                this.ContextMenuStrip.Items.Insert(insertIndex + 1, this._menuAsrHost);
+            }
+            else
+            {
+                this.ContextMenuStrip.Items.Add(this._menuAsrHost);
+            }
+        }
+
+        private void ApplyAsrPersistentSettings()
+        {
+            if (this._comboAsrModels == null || this._boxAsrPort == null || this._boxAsrExtraArgs == null || this._menuAsrForwarding == null)
+            {
+                return;
+            }
+
+            this._suppressAsrSettingsSave = true;
+            try
+            {
+                string[] audioModels = LlamaCppModelLoader.GetAudioModels().Select(m => m.DisplayName).ToArray();
+                this._comboAsrModels.Items.Clear();
+                this._comboAsrModels.Items.AddRange(audioModels);
+
+                int index = Array.FindIndex(audioModels, m => string.Equals(m, this._persistentSettings.AsrModel, StringComparison.OrdinalIgnoreCase));
+                if (index >= 0)
+                {
+                    this._comboAsrModels.SelectedIndex = index;
+                }
+                else if (audioModels.Length > 0)
+                {
+                    this._comboAsrModels.SelectedIndex = 0;
+                }
+
+                this._boxAsrPort.Text = this._persistentSettings.AsrPort.ToString(CultureInfo.InvariantCulture);
+                this._boxAsrExtraArgs.Text = this._persistentSettings.AsrExtraArgs;
+                this._menuAsrForwarding.Checked = this._persistentSettings.AsrEnabled;
+                this._boxAsrProxyPort!.Text = this._persistentSettings.AsrProxyPort.ToString(CultureInfo.InvariantCulture);
+            }
+            finally
+            {
+                this._suppressAsrSettingsSave = false;
+            }
+        }
+
+        private void SaveAsrSettings()
+        {
+            if (this._suppressAsrSettingsSave)
+            {
+                return;
+            }
+
+            this._persistentSettings.AsrModel = this._comboAsrModels?.SelectedItem as string ?? string.Empty;
+            this._persistentSettings.AsrPort = this.GetAsrPortFromUi();
+            this._persistentSettings.AsrExtraArgs = this._boxAsrExtraArgs?.Text ?? string.Empty;
+            this._persistentSettings.AsrEnabled = this._menuAsrForwarding?.Checked == true;
+            this._persistentSettings.AsrProxyPort = this.GetAsrProxyPortFromUi();
+            this.SavePersistentSettings();
+        }
+
+        private int GetAsrPortFromUi()
+        {
+            return int.TryParse(this._boxAsrPort?.Text?.Trim(), out int port) && port is > 0 and <= 65535
+                ? port
+                : DefaultAsrPort;
+        }
+
+        // ------------------------------------------------------------------
+        // UI event handlers
+        // ------------------------------------------------------------------
+
+        private void ComboAsrModels_SelectedIndexChanged(object? sender, EventArgs e) => this.SaveAsrSettings();
+
+        private void BoxAsrExtraArgs_KeyDown(object? sender, KeyEventArgs e)
+        {
+            if (e.KeyCode != Keys.Enter)
+            {
+                return;
+            }
+
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+            this.SaveAsrSettings();
+        }
+
+        private void BoxAsrPort_KeyDown(object? sender, KeyEventArgs e)
+        {
+            if (e.KeyCode != Keys.Enter)
+            {
+                return;
+            }
+
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+
+            if (!int.TryParse(this._boxAsrPort?.Text?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int port) || port is <= 0 or > 65535)
+            {
+                this._boxAsrPort!.Text = this._persistentSettings.AsrPort.ToString(CultureInfo.InvariantCulture);
+                return;
+            }
+
+            this._boxAsrPort!.Text = port.ToString(CultureInfo.InvariantCulture);
+            this.SaveAsrSettings();
+        }
+
+        private async void AsrLoadAttach_Click(object? sender, EventArgs e)
+        {
+            var cur = this.Cursor;
+            this.Cursor = Cursors.WaitCursor;
+            try
+            {
+                bool ok = await this.AttachOrStartAsrAsync(confirmWhenStarting: true);
+                Logger.Log(ok
+                    ? "[Asr] Load/Attach finished: ASR server ready."
+                    : "[Asr] Load/Attach finished: no ASR server available.");
+
+                if (ok)
+                {
+                    // A loaded ASR server is only useful through the bridge: make
+                    // sure audio forwarding and the Ollama bridge route are on.
+                    await this.EnableBridgeForAsrAsync();
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Asr] Load/Attach failed: {ex.Message}");
+                _ = MessageBox.Show(this, $"ASR server start failed: {Environment.NewLine}{ex.Message}", "ASR Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            finally
+            {
+                this.Cursor = cur;
+                // No ContextMenuStrip.Close() here: clicking an ASR sub-item must
+                // not collapse the menu (keep-open wiring above).
+            }
+        }
+
+        private void AsrKill_Click(object? sender, EventArgs e)
+        {
+            try
+            {
+                bool hadTrackedProcess = this._asrServerProcess != null;
+                this.StopTrackedAsrServerProcess();
+                Logger.Log(hadTrackedProcess
+                    ? "[Asr] Killed the widget-tracked ASR server process."
+                    : "[Asr] No tracked ASR process; an externally attached server stays running (use 'Kill llama-server' for all instances).");
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Asr] Kill failed: {ex.Message}");
+            }
+            // No ContextMenuStrip.Close() here either - keep the menu open.
+        }
+
+        private void BoxAsrProxyPort_KeyDown(object? sender, KeyEventArgs e)
+        {
+            if (e.KeyCode != Keys.Enter)
+            {
+                return;
+            }
+
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+
+            if (!int.TryParse(this._boxAsrProxyPort?.Text?.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int port) || port is <= 0 or > 65535)
+            {
+                this._boxAsrProxyPort!.Text = DefaultAsrProxyPort.ToString(CultureInfo.InvariantCulture);
+                return;
+            }
+
+            this._boxAsrProxyPort!.Text = port.ToString(CultureInfo.InvariantCulture);
+
+            // Restart the proxy if it is running, so the new port takes effect.
+            if (this._asrProxyServer is not null)
+            {
+                this.RestartAsrProxyServer();
+            }
+        }
+
+        private void AsrProxyToggle_Click(object? sender, EventArgs e)
+        {
+            if (this._asrProxyServer is not null)
+            {
+                this.StopAsrProxyServer();
+            }
+            else
+            {
+                this.StartAsrProxyServer();
+            }
+        }
+
+        private void StartAsrProxyServer()
+        {
+            int port = this.GetAsrProxyPortFromUi();
+            if (port is <= 0 or > 65535)
+            {
+                Logger.Log($"[AsrProxy] Invalid proxy port '{this._boxAsrProxyPort?.Text}'; using default {DefaultAsrProxyPort}.");
+                port = DefaultAsrProxyPort;
+            }
+
+            try
+            {
+                this._asrProxyServer = new AsrProxyServer(port, "http://localhost:8080");
+                this._menuAsrProxy!.Text = "Stop OpenAI Proxy";
+                Logger.Log($"[AsrProxy] OpenAI proxy started on http://localhost:{port} (target: llama-server 8080).");
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[AsrProxy] Failed to start: {ex.Message}");
+                _ = MessageBox.Show(this, $"OpenAI proxy failed to start:{Environment.NewLine}{ex.Message}", "ASR Proxy", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        private void StopAsrProxyServer()
+        {
+            try
+            {
+                this._asrProxyServer?.Dispose();
+            }
+            catch
+            {
+            }
+
+            this._asrProxyServer = null;
+            this._menuAsrProxy!.Text = "Start OpenAI Proxy";
+            Logger.Log("[AsrProxy] OpenAI proxy stopped.");
+        }
+
+        private void RestartAsrProxyServer()
+        {
+            this.StopAsrProxyServer();
+            this.StartAsrProxyServer();
+        }
+
+        private int GetAsrProxyPortFromUi()
+        {
+            return int.TryParse(this._boxAsrProxyPort?.Text?.Trim(), out int port) && port is > 0 and <= 65535
+                ? port
+                : DefaultAsrProxyPort;
+        }
+
+        /// <summary>
+        /// Turns on the Ollama bridge route for a freshly loaded/attached ASR
+        /// server: checks "ASR Audio Forwarding" and, when the bridge is not
+        /// running yet, enables it. The context menu stays open (the bridge
+        /// enable path normally closes it for manual clicks).
+        /// </summary>
+        private async Task EnableBridgeForAsrAsync()
+        {
+            if (this._menuAsrForwarding != null && this._menuAsrForwarding.Checked != true)
+            {
+                this._menuAsrForwarding.Checked = true; // persists via SaveAsrSettings
+            }
+
+            var item = this.rerouteAPILlamacppOllamaToolStripMenuItem;
+            if (item.Checked)
+            {
+                return;
+            }
+
+            // Drive the bridge enable directly instead of via the CheckedChanged
+            // event: the event handler is async-void and would close the context
+            // menu (suppressed here anyway) - calling it synchronously keeps the
+            // menu open and lets us await the outcome deterministically.
+            item.CheckedChanged -= this.rerouteAPILlamacppOllamaToolStripMenuItem_CheckedChanged;
+            item.Checked = true;
+            item.CheckedChanged += this.rerouteAPILlamacppOllamaToolStripMenuItem_CheckedChanged;
+
+            this._suppressBridgeMenuCloseForAsr = true;
+            try
+            {
+                await this.EnableBridgeRouteAsync(item);
+            }
+            finally
+            {
+                this._suppressBridgeMenuCloseForAsr = false;
+            }
+        }
+
+        private async void AsrForwarding_CheckedChanged(object? sender, EventArgs e)
+        {
+            this.SaveAsrSettings();
+
+            // Apply immediately when the bridge route is already running.
+            if (!this.rerouteAPILlamacppOllamaToolStripMenuItem.Checked)
+            {
+                return;
+            }
+
+            if (this._menuAsrForwarding?.Checked == true)
+            {
+                var cur = this.Cursor;
+                this.Cursor = Cursors.WaitCursor;
+                try
+                {
+                    await this.EnableAsrForwardingAsync();
+                }
+                finally
+                {
+                    this.Cursor = cur;
+                }
+            }
+            else
+            {
+                LlamaAsrTranscriber.AsrPort = 0;
+                LlamaAsrTranscriber.AsrModelFamily = null;
+                Logger.Log("[Asr] Audio forwarding disabled; audio payloads will be stripped as before.");
+            }
+        }
+
+        // ------------------------------------------------------------------
+        // Attach-or-start lifecycle
+        // ------------------------------------------------------------------
+
+        /// <summary>
+        /// Attaches to an ASR server already listening on the configured port, otherwise
+        /// builds the per-model-type load command, starts a tracked llama-server process
+        /// and waits until the server answers /health.
+        /// </summary>
+        private async Task<bool> AttachOrStartAsrAsync(bool confirmWhenStarting)
+        {
+            int port = this.GetAsrPortFromUi();
+            if (this._boxAsrPort != null)
+            {
+                this._boxAsrPort.Text = port.ToString(CultureInfo.InvariantCulture);
+            }
+
+            // Hybrid: attach when something already speaks llama-server on the port...
+            if (await LlamaAsrTranscriber.IsServerReachableAsync(port))
+            {
+                Logger.Log($"[Asr] ASR server already listening on port {port} - attaching (no new process started).");
+                LlamaAsrTranscriber.AsrPort = port;
+                LlamaAsrTranscriber.AsrModelFamily = this.DetectAttachedAsrModelFamily();
+                return true;
+            }
+
+            // ...otherwise start our own instance.
+            string? modelId = this._comboAsrModels?.SelectedItem as string;
+            if (string.IsNullOrWhiteSpace(modelId))
+            {
+                Logger.Log("[Asr] No ASR model selected; cannot start the ASR server.");
+                if (confirmWhenStarting)
+                {
+                    _ = MessageBox.Show(this, "No ASR model selected. Pick an audio model in 'Audio (ASR) > ASR Model'.", "ASR", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+
+                return false;
+            }
+
+            string? command = LlamaCppModelLoader.GetAsrModelLoadCommand(modelId, port, this._boxAsrExtraArgs?.Text);
+            if (command == null)
+            {
+                Logger.Log($"[Asr] ASR model '{modelId}' could not be resolved to a load command.");
+                if (confirmWhenStarting)
+                {
+                    _ = MessageBox.Show(this, $"ASR model '{modelId}' could not be resolved.", "ASR", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+
+                return false;
+            }
+
+            if (confirmWhenStarting)
+            {
+                DialogResult decision = MessageBox.Show(
+                    this,
+                    command + Environment.NewLine + Environment.NewLine + $"Start ASR server on port {port}?",
+                    "Start ASR Server",
+                    MessageBoxButtons.OKCancel,
+                    MessageBoxIcon.Question);
+                if (decision != DialogResult.OK)
+                {
+                    return false;
+                }
+            }
+
+            this.StartAsrServerProcess(command);
+
+            // llama-server binds the port only after the model is loaded - poll /health.
+            for (int elapsed = 0; elapsed < AsrStartupTimeoutSeconds; elapsed++)
+            {
+                if (await LlamaAsrTranscriber.IsServerReachableAsync(port))
+                {
+                    LlamaAsrTranscriber.AsrPort = port;
+                    LlamaAsrTranscriber.AsrModelFamily = WindowWidget.GetAsrModelFamily(modelId);
+                    Logger.Log($"[Asr] ASR server is up on port {port} after ~{elapsed}s.");
+                    return true;
+                }
+
+                if (this._asrServerProcess != null && this._asrServerProcess.HasExited)
+                {
+                    Logger.Log($"[Asr] ASR server process exited during startup (exit code {this._asrServerProcess.ExitCode}).");
+                    return false;
+                }
+
+                await Task.Delay(TimeSpan.FromSeconds(1));
+            }
+
+            Logger.Log($"[Asr] ASR server did not become reachable on port {port} within {AsrStartupTimeoutSeconds}s.");
+            return false;
+        }
+
+        /// <summary>
+        /// Called by the bridge enable flow: wires the ASR port into the transcriber
+        /// (soft - the bridge stays up even when the ASR server is unavailable).
+        /// </summary>
+        private async Task EnableAsrForwardingAsync()
+        {
+            if (this._menuAsrForwarding?.Checked != true)
+            {
+                LlamaAsrTranscriber.AsrPort = 0;
+                LlamaAsrTranscriber.AsrModelFamily = null;
+                Logger.Log("[Asr] Bridge enabled with ASR forwarding toggled off - audio payloads will be stripped as before.");
+                return;
+            }
+
+            bool ok = await this.AttachOrStartAsrAsync(confirmWhenStarting: false);
+            if (!ok)
+            {
+                LlamaAsrTranscriber.AsrPort = 0;
+                LlamaAsrTranscriber.AsrModelFamily = null;
+                Logger.Log("[Asr] Bridge enabled without a reachable ASR server (soft): text chat keeps working; audio requests will be rejected until an ASR server is up.");
+            }
+        }
+
+        /// <summary>
+        /// Family string for the transcriber, derived from the detected ASR kind of the
+        /// selected model. Currently only "lfm3" changes routing (media-tag prompt);
+        /// everything else (whisper, omni) uses the generic routes.
+        /// </summary>
+        internal static string? GetAsrModelFamily(string? modelId) =>
+            LlamaCppModelLoader.GetModel(modelId ?? string.Empty)?.AsrKind == AsrModelKind.Lfm3
+                ? "lfm3"
+                : null;
+
+        /// <summary>
+        /// Best-effort family detection for an externally attached server: the model
+        /// identity comes from the selected combo entry (the folder scan knows the
+        /// same GGUFs whether or not this widget started the server).
+        /// </summary>
+        private string? DetectAttachedAsrModelFamily() =>
+            WindowWidget.GetAsrModelFamily(this._comboAsrModels?.SelectedItem as string);
+
+        private void StartAsrServerProcess(string fullCommand)
+        {
+            if (string.IsNullOrWhiteSpace(fullCommand))
+            {
+                throw new InvalidOperationException("ASR llama-server command is empty.");
+            }
+
+            this.StopTrackedAsrServerProcess();
+
+            string trimmed = fullCommand.Trim();
+            const string executableName = "llama-server";
+            string arguments = trimmed.StartsWith(executableName + " ", StringComparison.OrdinalIgnoreCase)
+                ? trimmed[(executableName.Length + 1)..]
+                : string.Empty;
+
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = executableName,
+                Arguments = arguments,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true,
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+
+            this._asrServerProcess = new Process
+            {
+                StartInfo = startInfo,
+                EnableRaisingEvents = true
+            };
+            this._asrServerProcess.OutputDataReceived += this.HandleAsrServerOutputDataReceived;
+            this._asrServerProcess.ErrorDataReceived += this.HandleAsrServerOutputDataReceived;
+
+            if (!this._asrServerProcess.Start())
+            {
+                throw new InvalidOperationException("ASR llama-server process could not be started.");
+            }
+
+            this._asrServerProcess.BeginOutputReadLine();
+            this._asrServerProcess.BeginErrorReadLine();
+            Logger.Log($"[Asr] Started ASR llama-server on port {this.GetAsrPortFromUi()}.");
+        }
+
+        private void HandleAsrServerOutputDataReceived(object sender, DataReceivedEventArgs e)
+        {
+            string? line = e.Data;
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                return;
+            }
+
+            if (!this.toolStripMenuItem_hideCmd.Checked)
+            {
+                Logger.Log($"[Asr] {line}");
+            }
+        }
+
+        private void StopTrackedAsrServerProcess()
+        {
+            if (this._asrServerProcess == null)
+            {
+                return;
+            }
+
+            try
+            {
+                this._asrServerProcess.OutputDataReceived -= this.HandleAsrServerOutputDataReceived;
+                this._asrServerProcess.ErrorDataReceived -= this.HandleAsrServerOutputDataReceived;
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                if (!this._asrServerProcess.HasExited)
+                {
+                    this._asrServerProcess.Kill(true);
+                }
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                this._asrServerProcess.Dispose();
+            }
+            catch
+            {
+            }
+
+            this._asrServerProcess = null;
+        }
+    }
+}
