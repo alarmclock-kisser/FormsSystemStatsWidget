@@ -501,14 +501,37 @@ namespace FormsSystemStatsWidget.Forms
 
         private void ApplyGpuLayout()
         {
+            bool hasGpu = GpuStats.GpuNames.Count > 0;
             bool hasSecondGpu = this.Gpu2 != null;
+
+            // Show/hide GPU-related UI elements based on actual GPU detection
+            this.label_gpuUsage.Visible = hasGpu;
+            this.label_wattage.Visible = hasGpu;
+            this.label_vram.Visible = hasGpu;
+            this._progVram.Visible = hasGpu;
 
             this.label_gpuLoad2.Visible = hasSecondGpu;
             this.label_gpuWatts2.Visible = hasSecondGpu;
             this.label_gpuVram2.Visible = hasSecondGpu;
             this._progVram2.Visible = hasSecondGpu;
 
-            int clientHeight = hasSecondGpu ? MultiGpuClientHeight : SingleGpuClientHeight;
+            // Calculate proper client height based on detected GPUs
+            // Single GPU: RAM + GPU sections with padding
+            // Multi GPU: RAM + 2x GPU sections with padding
+            int baseHeight = 160; // RAM section height
+            int gpuSectionHeight = 60; // Height per GPU section
+            int padding = 8; // Bottom padding
+
+            int clientHeight = baseHeight + padding;
+            if (hasGpu)
+            {
+                clientHeight += gpuSectionHeight;
+                if (hasSecondGpu)
+                {
+                    clientHeight += gpuSectionHeight;
+                }
+            }
+
             this.ClientSize = new Size(this.ClientSize.Width, clientHeight);
 
             Size windowSize = new(256, clientHeight + 39);
