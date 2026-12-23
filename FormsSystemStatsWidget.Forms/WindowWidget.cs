@@ -609,13 +609,20 @@ namespace FormsSystemStatsWidget.Forms
 
         private void InitializeGpuSelection()
         {
-            if (GpuStats.GpuNames.Count <= 0)
+            int gpuCount = GpuStats.GpuCount;
+            
+            if (gpuCount <= 0)
             {
+                // No GPUs detected - don't create any GpuStats instances
+                this.ApplyGpuLayout();
                 return;
             }
 
+            // Create first GPU
             this.Gpu = new GpuStats(0);
-            if (GpuStats.GpuNames.Count > 1)
+            
+            // Create second GPU if available
+            if (gpuCount > 1)
             {
                 this.Gpu2 = new GpuStats(1);
             }
@@ -1982,8 +1989,9 @@ namespace FormsSystemStatsWidget.Forms
 
         private void ApplyGpuLayout()
         {
-            bool hasGpu = GpuStats.GpuNames.Count > 0;
-            bool hasSecondGpu = this.Gpu2 != null;
+            int gpuCount = GpuStats.GpuCount;
+            bool hasGpu = gpuCount > 0;
+            bool hasSecondGpu = gpuCount > 1;
 
             // Show/hide GPU-related UI elements based on actual GPU detection
             this.label_gpuUsage.Visible = hasGpu;

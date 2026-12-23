@@ -72,7 +72,6 @@ namespace FormsSystemStatsWidget.Core
         // ------------------------ Options ------------------------
 
         public int DeviceIndex { get; }
-        public static List<string> GpuNames = GpuProviderFactory.GetActiveProvider().GetGpuNames();
         public TimeSpan SampleInterval { get; set; } = TimeSpan.FromMilliseconds(100);
 
         public double StartThresholdUtil01 { get; set; } = 0.10; // 10%
@@ -82,6 +81,16 @@ namespace FormsSystemStatsWidget.Core
         public TimeSpan EndHold { get; set; } = TimeSpan.FromMilliseconds(600);
 
         public int MaxSamplesPerSession { get; set; } = 0;
+
+        /// <summary>
+        /// Gets the number of GPUs detected by the active provider.
+        /// </summary>
+        public static int GpuCount => GpuProviderFactory.GetActiveProvider().GetGpuCount();
+
+        /// <summary>
+        /// Gets the names of detected GPUs.
+        /// </summary>
+        public static List<string> GpuNames => GpuProviderFactory.GetActiveProvider().GetGpuNames();
 
         // ------------------------ Lifecycle ------------------------
 
