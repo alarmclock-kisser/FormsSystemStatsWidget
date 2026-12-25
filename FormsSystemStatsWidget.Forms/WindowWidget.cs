@@ -2004,22 +2004,17 @@ namespace FormsSystemStatsWidget.Forms
             this.label_gpuVram2.Visible = hasSecondGpu;
             this._progVram2?.Visible = hasSecondGpu;
 
-            // Calculate proper client height based on detected GPUs
-            // Single GPU: RAM + GPU sections with padding
-            // Multi GPU: RAM + 2x GPU sections with padding
-            int baseHeight = 160; // RAM section height
-            int gpuSectionHeight = 60; // Height per GPU section
-            int padding = 8; // Bottom padding
-
-            int clientHeight = baseHeight + padding;
-            if (hasGpu)
-            {
-                clientHeight += gpuSectionHeight;
-                if (hasSecondGpu)
-                {
-                    clientHeight += gpuSectionHeight;
-                }
-            }
+            // Client height = bottom edge of the lowest visible progress bar
+            // (VRAM2 > VRAM > RAM) plus 3 px padding, so the window ends
+            // flush under the content instead of showing an empty strip
+            // (the old fixed section heights overshot the bar positions).
+            Control? lastBar = hasSecondGpu
+                ? (Control?)this._progVram2 ?? this.progressBar_vram2
+                : hasGpu
+                    ? (Control?)this._progVram ?? this.progressBar_vram
+                    : (Control?)this._progRam ?? this.progressBar_ram;
+            const int bottomPadding = 3;
+            int clientHeight = (lastBar?.Bottom ?? this.progressBar_ram.Bottom) + bottomPadding;
 
             this.ClientSize = new Size(this.ClientSize.Width, clientHeight);
 
