@@ -1112,6 +1112,12 @@ namespace FormsSystemStatsWidget.Forms
             // ohne Re-Apply wird die Fenster-Opacity beim Toggle verloren
             // (Fenster wird volldeckend undurchsichtig).
             this.ReapplyWindowOpacity();
+
+            // (b) Erst jetzt sind echte Rahmenhöhe (Caption/Ränder) und die
+            // Font-Skalierung der Controls messbar: Fenstergröße neu ausrichten,
+            // damit die Client-Höhe exakt der untersten Progress-Bar + 3px
+            // entspricht (kein Ratespiel mit einer hartcodierten Caption-Höhe).
+            this.ApplyGpuLayout();
         }
 
         private void TrySetWindowTitleSafe(string title)
@@ -2014,19 +2020,38 @@ namespace FormsSystemStatsWidget.Forms
                     ? (Control?)this._progVram ?? this.progressBar_vram
                     : (Control?)this._progRam ?? this.progressBar_ram;
             const int bottomPadding = 3;
-            int clientHeight = (lastBar?.Bottom ?? this.progressBar_ram.Bottom) + bottomPadding;
+            int contentHeight = (lastBar?.Bottom ?? this.progressBar_ram.Bottom) + bottomPadding;
 
-            this.ClientSize = new Size(this.ClientSize.Width, clientHeight);
-
-            // (b) Im borderless-Modus (FormBorderStyle.None) gibt es keine
-            // Caption und keinen Rahmen — dann ist die Fenstergröße = Client-
-            // größe. Der alte +39-Puffer (FixedToolWindow-Caption) passt nur
-            // ins With-Handle-Bild und ließ das Widget nach unten/rechts
-            // über die Inhaltsladebalken hinauswachsen.
+            // (b) Never guess the caption/border height (the old hard-coded
+            // +39 overshot the real FixedToolWindow frame on most systems and
+            // DPI settings, leaving a black strip below the last bar). Measure
+            // the actual non-client delta from the current window instead.
+            // Without a handle yet (first layout pass during construction) the
+            // delta is unknown - OnHandleCreated re-runs ApplyGpuLayout once
+            // the frame exists and the font scaling has been applied.
             bool borderless = this.FormBorderStyle == FormBorderStyle.None;
+            int frameHeightDelta = !borderless && this.IsHandleCreated
+                ? Math.Max(0, this.Height - this.ClientSize.Height)
+                : 0;
+            int frameWidthDelta = !borderless && this.IsHandleCreated
+                ? Math.Max(0, this.Width - this.ClientSize.Width)
+                : 0;
+
+            this.ClientSize = new Size(this.ClientSize.Width, contentHeight);
+
+            // No handle yet (first layout pass during construction): the frame
+            // height is not measurable and the font scaling has not run - only
+            // set the client size here; OnHandleCreated applies the lock.
+            if (!borderless && !this.IsHandleCreated)
+            {
+                return;
+            }
+
             Size windowSize = borderless
-                ? new Size(240, clientHeight)
-                : new Size(256, clientHeight + 39);
+                ? new Size(this.ClientSize.Width, contentHeight)
+                : new Size(
+                    this.ClientSize.Width + Math.Max(frameWidthDelta, 16),
+                    contentHeight + frameHeightDelta);
             this.MinimumSize = windowSize;
             this.MaximumSize = windowSize;
         }

@@ -62,9 +62,16 @@ namespace FormsSystemStatsWidget.Core
         /// <summary>Port of the ASR llama-server instance. 0 (or negative) disables audio forwarding.</summary>
         public static int AsrPort { get; set; }
 
+        /// <summary>
+        /// Set by the widget when the (attached or started) ASR server answers via HTTPS
+        /// instead of plain HTTP - the transcriber then builds its base URL with the
+        /// https scheme. Defaults to false (llama-server speaks plain http).
+        /// </summary>
+        public static bool AsrUseHttps { get; set; }
+
         public static bool Enabled => AsrPort > 0;
 
-        public static string AsrBaseUrl => $"http://localhost:{AsrPort}";
+        public static string AsrBaseUrl => $"http{(AsrUseHttps ? "s" : "")}://localhost:{AsrPort}";
 
         /// <summary>Test seam: injected into the transient HttpClient.</summary>
         internal static HttpMessageHandler? HandlerOverrideForTest { get; set; }
@@ -608,23 +615,58 @@ namespace FormsSystemStatsWidget.Core
         /// <summary>True when a llama-server (or anything speaking HTTP) answers /health on the port.</summary>
         public static async Task<bool> IsServerReachableAsync(int port, CancellationToken ct = default)
         {
+            return (await ProbeServerAsync(port, ct)).Reachable;
+        }
+
+        /// <summary>
+        /// Probes the port for a running server on both schemes: plain http first,
+        /// then https (local llama-server https endpoints typically carry a
+        /// self-signed certificate, which this localhost probe accepts).
+        /// Returns whether a server answered and which scheme it answered on -
+        /// the widget attaches to that existing instance instead of starting a
+        /// new llama-server process on the same port.
+        /// </summary>
+        public static async Task<(bool Reachable, bool ViaHttps)> ProbeServerAsync(int port, CancellationToken ct = default)
+        {
             if (port <= 0)
             {
-                return false;
+                return (false, false);
             }
 
-            try
+            foreach (bool viaHttps in new[] { false, true })
             {
-                using HttpClient client = HandlerOverrideForTest is not null
-                    ? new HttpClient(HandlerOverrideForTest)
-                    : new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
-                using HttpResponseMessage response = await client.GetAsync($"http://localhost:{port}/health", ct);
-                return response.IsSuccessStatusCode;
+                try
+                {
+                    using HttpClient client = HandlerOverrideForTest is not null
+                        ? new HttpClient(HandlerOverrideForTest)
+                        : CreateProbeClient(viaHttps);
+                    using HttpResponseMessage response = await client.GetAsync(
+                        $"http{(viaHttps ? "s" : "")}://localhost:{port}/health", ct);
+                    if (response.IsSuccessStatusCode)
+                    {
+                        return (true, viaHttps);
+                    }
+                }
+                catch
+                {
+                    // Scheme not answering (or TLS mismatch) - try the other one.
+                }
             }
-            catch
+
+            return (false, false);
+        }
+
+        private static HttpClient CreateProbeClient(bool viaHttps)
+        {
+            var handler = new HttpClientHandler();
+            if (viaHttps)
             {
-                return false;
+                // Self-signed certificate of a local llama-server https endpoint.
+                handler.ServerCertificateCustomValidationCallback =
+                    HttpClientHandler.DangerousAcceptAnyServerCertificateValidator;
             }
+
+            return new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(3) };
         }
     }
 }

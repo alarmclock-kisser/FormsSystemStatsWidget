@@ -481,16 +481,22 @@ namespace FormsSystemStatsWidget.Forms
                 this._boxAsrPort.Text = port.ToString(CultureInfo.InvariantCulture);
             }
 
-            // Hybrid: attach when something already speaks llama-server on the port...
-            if (await LlamaAsrTranscriber.IsServerReachableAsync(port))
+            // Hybrid: attach when something already speaks llama-server on the port
+            // (probed on http AND https) ...
+            (bool reachable, bool viaHttps) probe = await LlamaAsrTranscriber.ProbeServerAsync(port);
+            if (probe.reachable)
             {
-                Logger.Log($"[Asr] ASR server already listening on port {port} - attaching (no new process started).");
+                // Found and running: bridge to the existing instance - never start
+                // a second llama-server process on a port that is already taken.
+                Logger.Log($"[Asr] ASR server already listening on port {port} ({(probe.viaHttps ? "https" : "http")}) - attaching to the existing server, no new llama-server process started.");
                 LlamaAsrTranscriber.AsrPort = port;
+                LlamaAsrTranscriber.AsrUseHttps = probe.viaHttps;
                 LlamaAsrTranscriber.AsrModelFamily = this.DetectAttachedAsrModelFamily();
                 return true;
             }
 
-            // ...otherwise start our own instance.
+            // ...otherwise start our own instance (plain http).
+            LlamaAsrTranscriber.AsrUseHttps = false;
             string? modelId = this._comboAsrModels?.SelectedItem as string;
             if (string.IsNullOrWhiteSpace(modelId))
             {
@@ -534,11 +540,13 @@ namespace FormsSystemStatsWidget.Forms
             // llama-server binds the port only after the model is loaded - poll /health.
             for (int elapsed = 0; elapsed < AsrStartupTimeoutSeconds; elapsed++)
             {
-                if (await LlamaAsrTranscriber.IsServerReachableAsync(port))
+                (bool reachable, bool viaHttps) startupProbe = await LlamaAsrTranscriber.ProbeServerAsync(port);
+                if (startupProbe.reachable)
                 {
                     LlamaAsrTranscriber.AsrPort = port;
+                    LlamaAsrTranscriber.AsrUseHttps = startupProbe.viaHttps;
                     LlamaAsrTranscriber.AsrModelFamily = WindowWidget.GetAsrModelFamily(modelId);
-                    Logger.Log($"[Asr] ASR server is up on port {port} after ~{elapsed}s.");
+                    Logger.Log($"[Asr] ASR server is up on port {port} ({(startupProbe.viaHttps ? "https" : "http")}) after ~{elapsed}s.");
                     return true;
                 }
 
