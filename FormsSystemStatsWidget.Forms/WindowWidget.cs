@@ -1113,10 +1113,30 @@ namespace FormsSystemStatsWidget.Forms
             // (Fenster wird volldeckend undurchsichtig).
             this.ReapplyWindowOpacity();
 
-            // (b) Erst jetzt sind echte Rahmenhöhe (Caption/Ränder) und die
-            // Font-Skalierung der Controls messbar: Fenstergröße neu ausrichten,
-            // damit die Client-Höhe exakt der untersten Progress-Bar + 3px
-            // entspricht (kein Ratespiel mit einer hartcodierten Caption-Höhe).
+            // (b) Erste Größenmessung, sobald der Rahmen existiert: beim App-Start
+            // ist der Handle hier noch NICHT erstellt (Application.Run erzeugt ihn
+            // erst beim Show), und die Font-/DPI-Skalierung der Controls ist noch
+            // nicht durchgelaufen. OnLoad/OnShown messen danach final nach.
+            this.ApplyGpuLayout();
+        }
+
+        protected override void OnLoad(EventArgs e)
+        {
+            base.OnLoad(e);
+
+            // Startup-Layout finalisieren: Handle + Font-Skalierung existieren jetzt.
+            this.ApplyGpuLayout();
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+
+            // Zweite Messung, NACH dem ersten paint/Resize: die Position der
+            // Progress-Bars ist erst nach dem initialen Layout stabil, und
+            // MinimumSize/MaximumSize greifen zuverlässig erst, wenn das Fenster
+            // einmal wirklich sichtbar war. Ohne diesen Call bleibt das Widget am
+            // Startup zu hoch, bis man den No-Handle-Toggle zweimal bedient.
             this.ApplyGpuLayout();
         }
 
