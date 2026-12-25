@@ -87,6 +87,12 @@ namespace FormsSystemStatsWidget.Forms
         public int AsrPort { get; set; } = 7023;
         public string AsrExtraArgs { get; set; } = string.Empty;
         public int AsrProxyPort { get; set; } = 9000;
+
+        // OpenAI proxy target: the main model server (or any other OpenAI-compatible
+        // endpoint) that chat completions are forwarded to after ASR replacement.
+        // The API key is stored as a DPAPI-protected base64 blob, never as plaintext.
+        public string AsrProxyTargetUrl { get; set; } = "http://127.0.0.1:9931";
+        public string AsrProxyApiKeyProtected { get; set; } = string.Empty;
         public string AdditionalLoadArgs { get; set; } = "--mlock -t 4 -tb 4";
         public Point WidgetPosition { get; set; } = new(0, 0);
         public int WidgetMonitorId { get; set; } = 0;

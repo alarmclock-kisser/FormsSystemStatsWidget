@@ -387,6 +387,22 @@ public sealed class LlamaCppModelLoaderTests : IDisposable
     }
 
     [TestMethod]
+    public void IsGemmaAudioModel_MatchesE2B_E4B_12B_Only()
+    {
+        Assert.IsTrue(LlamaCppModelLoader.IsGemmaAudioModel("gemma-4-e2b-it-Q6_K"));
+        Assert.IsTrue(LlamaCppModelLoader.IsGemmaAudioModel("gemma-4-E4B-it-qat-q4_0"));
+        Assert.IsTrue(LlamaCppModelLoader.IsGemmaAudioModel("gemma-4-12b-it-qat-q4_0", "gemma-4-12b-it-qat-q4_0"));
+        Assert.IsTrue(LlamaCppModelLoader.IsGemmaAudioModel(null, "gemma-4-e4b"));
+
+        // Other sizes / generations / variants are not the audio family.
+        Assert.IsFalse(LlamaCppModelLoader.IsGemmaAudioModel("gemma-4-27b-it"));
+        Assert.IsFalse(LlamaCppModelLoader.IsGemmaAudioModel("gemma-4-31b-it"));
+        Assert.IsFalse(LlamaCppModelLoader.IsGemmaAudioModel("gemma-4-coder-v6"));
+        Assert.IsFalse(LlamaCppModelLoader.IsGemmaAudioModel("gemma-3-12b-it"));
+        Assert.IsFalse(LlamaCppModelLoader.IsGemmaAudioModel(null));
+    }
+
+    [TestMethod]
     public void DetectAsrKind_GenericAudioKeyword_DefaultsToWhisper()
     {
         Assert.AreEqual(AsrModelKind.Whisper, LlamaCppModelLoader.DetectAsrKind("my-audio-model"));
@@ -489,6 +505,7 @@ public sealed class LlamaCppModelLoaderTests : IDisposable
 
         Assert.IsNotNull(command);
         StringAssert.Contains(command!, "-c 8192");
+        StringAssert.Contains(command!, "--jinja");
         StringAssert.Contains(command!, $"--mmproj \"{Path.Combine(root, "mmproj-gemma-4-12b-it-qat-q4_0.gguf")}\"");
     }
 

@@ -130,6 +130,16 @@ namespace FormsSystemStatsWidget.Core
         }
 
         /// <summary>
+        /// True when the model name and/or root folder marks a Gemma-4 audio variant
+        /// (E2B / E4B / 12B). Gemma 4 is a thinking chat model with a native audio
+        /// encoder in its mmproj: transcription requests must carry
+        /// chat_template_kwargs {"enable_thinking": false} plus a max_tokens cap,
+        /// otherwise the reply lands in reasoning_content and "content" stays empty.
+        /// </summary>
+        public static bool IsGemmaAudioModel(string? modelName, string? rootDirName = null) =>
+            AsrGemmaRegex().IsMatch(string.Join(' ', rootDirName ?? string.Empty, modelName ?? string.Empty));
+
+        /// <summary>
         /// Parses a trailing part pattern from a file name (without extension).
         /// Supports "NNN-of-MMM", "partNNN-MMM", and bare "NNN" styles.
         /// Returns (partNumber, totalParts, trailingToken) or null if no pattern.
@@ -287,6 +297,14 @@ namespace FormsSystemStatsWidget.Core
             if (model.MmprojFilePath != null)
             {
                 _ = sb.Append($"--mmproj \"{model.MmprojFilePath}\" ");
+            }
+
+            // Gemma 4 needs its Jinja chat template for audio content parts; recent
+            // llama-server builds enable Jinja by default, older ones require the
+            // flag - passing it explicitly is safe on both.
+            if (IsGemmaAudioModel(model.Name, Path.GetDirectoryName(model.ModelFilePaths[0])))
+            {
+                _ = sb.Append("--jinja ");
             }
 
             if (!string.IsNullOrWhiteSpace(extraArgs))

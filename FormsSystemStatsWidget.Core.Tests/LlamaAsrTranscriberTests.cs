@@ -297,6 +297,71 @@ public sealed class LlamaAsrTranscriberTests
     }
 
     // ------------------------------------------------------------------
+    // Gemma-4 family route (thinking model: enable_thinking=false + cap)
+    // ------------------------------------------------------------------
+
+    [TestMethod]
+    public async Task Transcribe_Gemma4Family_ChatRequest_DisablesThinkingAndCapsTokens()
+    {
+        var handler = new RecordingHandler(req =>
+            req.RequestUri!.AbsolutePath == "/v1/audio/transcriptions"
+                ? Json("""{"text":"hallo welt"}""", HttpStatusCode.NotImplemented)
+                : Json("""{"choices":[{"message":{"content":"transkript"}}]}"""));
+        LlamaAsrTranscriber.HandlerOverrideForTest = handler;
+        LlamaAsrTranscriber.AsrModelFamily = "gemma4";
+
+        string? result = await LlamaAsrTranscriber.TranscribeAsync(
+            new AsrAudioPayload(Convert.FromBase64String(Base64Hello), "wav", "test"));
+
+        Assert.AreEqual("transkript", result);
+
+        // Second request is the chat fallback for the gemma family.
+        Assert.AreEqual("/v1/chat/completions", handler.Requests[1].RequestUri!.AbsolutePath);
+        string body = handler.RequestBodies[1];
+        StringAssert.Contains(body, "\"enable_thinking\":false");
+        StringAssert.Contains(body, "\"max_tokens\":");
+
+        // Audio part must come before the instruction text part.
+        int audioIdx = body.IndexOf("\"input_audio\"", StringComparison.Ordinal);
+        int textIdx = body.IndexOf("\"text\":", StringComparison.Ordinal);
+        Assert.IsTrue(audioIdx >= 0 && textIdx > audioIdx, "Audio part must precede the text instruction.");
+    }
+
+    [TestMethod]
+    public async Task Transcribe_NonGemmaFamily_ChatRequest_HasNoThinkingSwitch()
+    {
+        var handler = new RecordingHandler(req =>
+            req.RequestUri!.AbsolutePath == "/v1/audio/transcriptions"
+                ? Json("""{"text":"hallo welt"}""", HttpStatusCode.NotImplemented)
+                : Json("""{"choices":[{"message":{"content":"ok"}}]}"""));
+        LlamaAsrTranscriber.HandlerOverrideForTest = handler;
+        LlamaAsrTranscriber.AsrModelFamily = null;
+
+        await LlamaAsrTranscriber.TranscribeAsync(
+            new AsrAudioPayload(Convert.FromBase64String(Base64Hello), "wav", "test"));
+
+        string body = handler.RequestBodies[1];
+        Assert.IsFalse(body.Contains("enable_thinking"), "Non-gemma families must not send the thinking switch.");
+        Assert.IsFalse(body.Contains("max_tokens"), "Non-gemma families must not carry the token cap.");
+    }
+
+    [TestMethod]
+    public void EstimateTranscriptionMaxTokens_WavScalesWithDuration_Clamped()
+    {
+        // 16 kHz mono 16-bit = 32000 bytes/s; 64 + 8 tokens per second.
+        Assert.AreEqual(256, LlamaAsrTranscriber.EstimateTranscriptionMaxTokens(
+            new AsrAudioPayload(new byte[32_000], "wav", "test"))); // ~1 s -> floor 256
+        Assert.AreEqual(304, LlamaAsrTranscriber.EstimateTranscriptionMaxTokens(
+            new AsrAudioPayload(new byte[30 * 32_000], "wav", "test"))); // ~30 s
+        Assert.AreEqual(4096, LlamaAsrTranscriber.EstimateTranscriptionMaxTokens(
+            new AsrAudioPayload(new byte[20 * 1024 * 1024], "wav", "test"))); // ~640 s -> cap 4096
+
+        // Compressed/unknown format: 30 s fallback estimate.
+        Assert.AreEqual(304, LlamaAsrTranscriber.EstimateTranscriptionMaxTokens(
+            new AsrAudioPayload(new byte[1000], "mp3", "test")));
+    }
+
+    // ------------------------------------------------------------------
     // Replacement pass
     // ------------------------------------------------------------------
 

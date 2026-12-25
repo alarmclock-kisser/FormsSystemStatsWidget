@@ -45,6 +45,8 @@ namespace FormsSystemStatsWidget.Forms
         private AsrProxyServer? _asrProxyServer;
         private ToolStripMenuItem? _menuAsrProxy;
         private ToolStripTextBox? _boxAsrProxyPort;
+        private ToolStripTextBox? _boxAsrProxyTargetUrl;
+        private ToolStripTextBox? _boxAsrProxyApiKey;
 
         // ------------------------------------------------------------------
         // Menu construction (built in code, same pattern as the OnnxGenai submenus)
@@ -129,9 +131,32 @@ namespace FormsSystemStatsWidget.Forms
             var proxyPortMenu = new ToolStripMenuItem("Proxy Port");
             proxyPortMenu.DropDownItems.Add(this._boxAsrProxyPort);
 
+            // Target of the proxy: the main model server (or any other OpenAI-compatible
+            // endpoint). Chat completions are forwarded here 1:1 after ASR replacement.
+            this._boxAsrProxyTargetUrl = new ToolStripTextBox
+            {
+                Size = new Size(260, 23),
+                Text = "http://127.0.0.1:9931",
+                ToolTipText = "Target OpenAI-compatible endpoint the proxy forwards to after audio transcription (e.g. your main llama-server). Default: http://127.0.0.1:9931"
+            };
+            this._boxAsrProxyTargetUrl.KeyDown += this.BoxAsrProxyTargetUrl_KeyDown;
+
+            var proxyTargetMenu = new ToolStripMenuItem("Proxy Target URL");
+            proxyTargetMenu.DropDownItems.Add(this._boxAsrProxyTargetUrl);
+
+            this._boxAsrProxyApiKey = new ToolStripTextBox
+            {
+                Size = new Size(260, 23),
+                ToolTipText = "Optional API key sent to the target endpoint as 'Authorization: Bearer <key>' when the client request carries none. Stored DPAPI-protected for your Windows user, never as plaintext."
+            };
+            this._boxAsrProxyApiKey.KeyDown += this.BoxAsrProxyApiKey_KeyDown;
+
+            var proxyKeyMenu = new ToolStripMenuItem("Proxy API Key");
+            proxyKeyMenu.DropDownItems.Add(this._boxAsrProxyApiKey);
+
             this._menuAsrProxy = new ToolStripMenuItem("Start OpenAI Proxy")
             {
-                ToolTipText = "Starts a pure OpenAI-to-OpenAI proxy on the proxy port: audio payloads are transcribed via the ASR server, everything else is forwarded 1:1 to the llama-server. No Ollama API translation."
+                ToolTipText = "Starts a pure OpenAI-to-OpenAI proxy on the proxy port: audio payloads are transcribed via the ASR server, everything else is forwarded 1:1 to the proxy target URL (default http://127.0.0.1:9931). No Ollama API translation."
             };
             this._menuAsrProxy.Click += this.AsrProxyToggle_Click;
             this._menuAsrProxy.Click += this.CheckableMenuItemClicked_KeepMenuOpen;
@@ -150,6 +175,8 @@ namespace FormsSystemStatsWidget.Forms
                 this._menuAsrKill,
                 this._menuAsrForwarding,
                 proxyPortMenu,
+                proxyTargetMenu,
+                proxyKeyMenu,
                 this._menuAsrProxy,
             });
 
@@ -167,7 +194,8 @@ namespace FormsSystemStatsWidget.Forms
 
         private void ApplyAsrPersistentSettings()
         {
-            if (this._comboAsrModels == null || this._boxAsrPort == null || this._boxAsrExtraArgs == null || this._menuAsrForwarding == null)
+            if (this._comboAsrModels == null || this._boxAsrPort == null || this._boxAsrExtraArgs == null || this._menuAsrForwarding == null
+                || this._boxAsrProxyTargetUrl == null || this._boxAsrProxyApiKey == null)
             {
                 return;
             }
@@ -193,6 +221,8 @@ namespace FormsSystemStatsWidget.Forms
                 this._boxAsrExtraArgs.Text = this._persistentSettings.AsrExtraArgs;
                 this._menuAsrForwarding.Checked = this._persistentSettings.AsrEnabled;
                 this._boxAsrProxyPort!.Text = this._persistentSettings.AsrProxyPort.ToString(CultureInfo.InvariantCulture);
+                this._boxAsrProxyTargetUrl!.Text = this._persistentSettings.AsrProxyTargetUrl;
+                this._boxAsrProxyApiKey!.Text = ProtectedSecretStore.Unprotect(this._persistentSettings.AsrProxyApiKeyProtected);
             }
             finally
             {
@@ -212,6 +242,9 @@ namespace FormsSystemStatsWidget.Forms
             this._persistentSettings.AsrExtraArgs = this._boxAsrExtraArgs?.Text ?? string.Empty;
             this._persistentSettings.AsrEnabled = this._menuAsrForwarding?.Checked == true;
             this._persistentSettings.AsrProxyPort = this.GetAsrProxyPortFromUi();
+            this._persistentSettings.AsrProxyTargetUrl = this.GetAsrProxyTargetUrlFromUi();
+            this._persistentSettings.AsrProxyApiKeyProtected =
+                ProtectedSecretStore.Protect(this._boxAsrProxyApiKey?.Text?.Trim());
             this.SavePersistentSettings();
         }
 
@@ -354,11 +387,19 @@ namespace FormsSystemStatsWidget.Forms
                 port = DefaultAsrProxyPort;
             }
 
+            string targetUrl = this.GetAsrProxyTargetUrlFromUi();
+            string? apiKey = ProtectedSecretStore.Unprotect(this._persistentSettings.AsrProxyApiKeyProtected);
+            if (string.IsNullOrWhiteSpace(apiKey))
+            {
+                // Fall back to the live field value (not saved yet, e.g. typed but Enter pending).
+                apiKey = this._boxAsrProxyApiKey?.Text?.Trim();
+            }
+
             try
             {
-                this._asrProxyServer = new AsrProxyServer(port, "http://localhost:8080");
+                this._asrProxyServer = new AsrProxyServer(port, targetUrl, apiKey);
                 this._menuAsrProxy!.Text = "Stop OpenAI Proxy";
-                Logger.Log($"[AsrProxy] OpenAI proxy started on http://localhost:{port} (target: llama-server 8080).");
+                Logger.Log($"[AsrProxy] OpenAI proxy started on http://localhost:{port} (target: {targetUrl}).");
             }
             catch (Exception ex)
             {
@@ -393,6 +434,53 @@ namespace FormsSystemStatsWidget.Forms
             return int.TryParse(this._boxAsrProxyPort?.Text?.Trim(), out int port) && port is > 0 and <= 65535
                 ? port
                 : DefaultAsrProxyPort;
+        }
+
+        private string GetAsrProxyTargetUrlFromUi()
+        {
+            string url = this._boxAsrProxyTargetUrl?.Text?.Trim() ?? string.Empty;
+            return string.IsNullOrWhiteSpace(url) ? "http://127.0.0.1:9931" : url;
+        }
+
+        private void BoxAsrProxyTargetUrl_KeyDown(object? sender, KeyEventArgs e)
+        {
+            if (e.KeyCode != Keys.Enter)
+            {
+                return;
+            }
+
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+
+            string url = this.GetAsrProxyTargetUrlFromUi();
+            this._boxAsrProxyTargetUrl!.Text = url;
+
+            // Restart the proxy if it is running, so the new target takes effect.
+            if (this._asrProxyServer is not null)
+            {
+                this.RestartAsrProxyServer();
+            }
+
+            this.SaveAsrSettings();
+        }
+
+        private void BoxAsrProxyApiKey_KeyDown(object? sender, KeyEventArgs e)
+        {
+            if (e.KeyCode != Keys.Enter)
+            {
+                return;
+            }
+
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+
+            // Restart the proxy if it is running, so the new key takes effect.
+            if (this._asrProxyServer is not null)
+            {
+                this.RestartAsrProxyServer();
+            }
+
+            this.SaveAsrSettings();
         }
 
         /// <summary>
@@ -588,13 +676,34 @@ namespace FormsSystemStatsWidget.Forms
 
         /// <summary>
         /// Family string for the transcriber, derived from the detected ASR kind of the
-        /// selected model. Currently only "lfm3" changes routing (media-tag prompt);
-        /// everything else (whisper, omni) uses the generic routes.
+        /// selected model. "lfm3" changes routing to the documented media-tag prompt;
+        /// "gemma4" makes the chat route send enable_thinking=false plus a max_tokens
+        /// cap (Gemma 4 is a thinking model and would otherwise return an empty
+        /// transcript); everything else (whisper, omni) uses the generic routes.
         /// </summary>
-        internal static string? GetAsrModelFamily(string? modelId) =>
-            LlamaCppModelLoader.GetModel(modelId ?? string.Empty)?.AsrKind == AsrModelKind.Lfm3
-                ? "lfm3"
+        internal static string? GetAsrModelFamily(string? modelId)
+        {
+            var model = LlamaCppModelLoader.GetModel(modelId ?? string.Empty);
+            if (model == null)
+            {
+                return null;
+            }
+
+            if (model.AsrKind == AsrModelKind.Lfm3)
+            {
+                return "lfm3";
+            }
+
+            string? rootDir = model.ModelFilePaths.Count > 0
+                ? System.IO.Path.GetDirectoryName(model.ModelFilePaths[0])
                 : null;
+            if (LlamaCppModelLoader.IsGemmaAudioModel(model.Name, rootDir))
+            {
+                return "gemma4";
+            }
+
+            return null;
+        }
 
         /// <summary>
         /// Best-effort family detection for an externally attached server: the model

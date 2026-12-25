@@ -429,8 +429,10 @@ namespace FormsSystemStatsWidget.Core
         /// <summary>
         /// Transcribes one payload. LFM3 audio models go straight to the documented
         /// media-tag route; everything else tries /v1/audio/transcriptions first
-        /// (Whisper-family), then falls back to a non-streaming chat completion with
-        /// the audio content part (mtmd Omni models). Returns null when all routes fail.
+        /// (Whisper-family and recent llama-server builds), then falls back to a
+        /// non-streaming chat completion with the audio content part (mtmd Omni
+        /// models; the Gemma-4 family additionally sends enable_thinking=false and
+        /// a max_tokens cap). Returns null when all routes fail.
         /// </summary>
         public static async Task<string?> TranscribeAsync(AsrAudioPayload audio, CancellationToken ct = default)
         {
@@ -527,6 +529,8 @@ namespace FormsSystemStatsWidget.Core
                     ? prompt + " <__media__>"
                     : prompt;
 
+                bool gemmaFamily = string.Equals(AsrModelFamily, "gemma4", StringComparison.OrdinalIgnoreCase);
+
                 JsonObject request = new()
                 {
                     ["model"] = "asr",
@@ -537,9 +541,11 @@ namespace FormsSystemStatsWidget.Core
                         new JsonObject
                         {
                             ["role"] = "user",
+                            // Audio part first, instruction second: chat models with a
+                            // native audio encoder (Gemma 4 & friends) otherwise tend to
+                            // answer the spoken question instead of transcribing it.
                             ["content"] = new JsonArray
                             {
-                                new JsonObject { ["type"] = "text", ["text"] = textPrompt },
                                 new JsonObject
                                 {
                                     ["type"] = "input_audio",
@@ -548,11 +554,26 @@ namespace FormsSystemStatsWidget.Core
                                         ["data"] = Convert.ToBase64String(audio.Data),
                                         ["format"] = audio.Format,
                                     }
-                                }
+                                },
+                                new JsonObject { ["type"] = "text", ["text"] = textPrompt }
                             }
                         }
                     }
                 };
+
+                if (gemmaFamily)
+                {
+                    // Gemma 4 is a thinking model: without this switch the reply lands
+                    // in reasoning_content and "content" stays empty (finish_reason:
+                    // length). Templates without the switch simply ignore it. The token
+                    // cap stops the model from rambling on after the transcript
+                    // (~3 words/s of speech; 64 + 8 tokens per second is generous).
+                    request["chat_template_kwargs"] = new JsonObject
+                    {
+                        ["enable_thinking"] = false
+                    };
+                    request["max_tokens"] = EstimateTranscriptionMaxTokens(audio);
+                }
 
                 using StringContent content = new(request.ToJsonString(), Encoding.UTF8, "application/json");
                 using HttpResponseMessage response = await client.PostAsync(
@@ -574,6 +595,20 @@ namespace FormsSystemStatsWidget.Core
                 Logger.Log($"[AsrBridge] Chat fallback failed: {ex.Message}");
                 return null;
             }
+        }
+
+        /// <summary>
+        /// Generous max_tokens cap for a transcription request: speech runs at about
+        /// 3 words/second, so 64 + 8 tokens per clip second is ample. WAV bytes give a
+        /// decent duration estimate for 16 kHz mono 16-bit audio; other/unknown formats
+        /// fall back to a 30-second clip (the encoder's chunk size).
+        /// </summary>
+        internal static int EstimateTranscriptionMaxTokens(AsrAudioPayload audio)
+        {
+            double seconds = audio.Format is "wav" or "wave" && audio.Data.Length > 0
+                ? Math.Max(1.0, audio.Data.Length / 32_000.0)
+                : 30.0;
+            return (int)Math.Clamp(64 + 8 * seconds, 256, 4096);
         }
 
         private static string? ExtractMessageText(JsonNode? content)

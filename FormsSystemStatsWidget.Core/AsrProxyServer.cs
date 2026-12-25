@@ -26,15 +26,17 @@ namespace FormsSystemStatsWidget.Core
         private readonly CancellationTokenSource _cts;
         private readonly Task _runTask;
         private readonly string _listenPrefix;
+        private readonly string? _targetApiKey;
         private bool _disposed;
 
-        public AsrProxyServer(int listenPort, string targetBaseUrl = "http://localhost:8080")
+        public AsrProxyServer(int listenPort, string targetBaseUrl = "http://127.0.0.1:9931", string? targetApiKey = null)
         {
             _listener = new HttpListener();
             _listenPrefix = $"http://localhost:{listenPort}/";
             _listener.Prefixes.Add(_listenPrefix);
             _httpClient = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
             TargetBaseUrl = targetBaseUrl;
+            _targetApiKey = string.IsNullOrWhiteSpace(targetApiKey) ? null : targetApiKey.Trim();
             _cts = new CancellationTokenSource();
             _runTask = Task.Run(() => RunAsync(_cts.Token));
         }
@@ -53,7 +55,7 @@ namespace FormsSystemStatsWidget.Core
             try
             {
                 _listener.Start();
-                Logger.Log($"[AsrProxy] Listening on {_listenPrefix}");
+                Logger.Log($"[AsrProxy] Listening on {_listenPrefix} -> forwarding chat completions to {TargetBaseUrl}{(_targetApiKey != null ? " (configured API key)" : string.Empty)}");
 
                 while (!ct.IsCancellationRequested && _listener.IsListening)
                 {
@@ -163,11 +165,20 @@ namespace FormsSystemStatsWidget.Core
                 Content = content
             };
 
-            // Pass through Authorization header if present.
+            // Authorization: pass the client's header through when it sent one;
+            // otherwise use the configured target API key (so the proxy can bridge
+            // to a protected OpenAI-compatible endpoint).
             string? auth = ctx.Request.Headers["Authorization"];
             if (!string.IsNullOrWhiteSpace(auth))
             {
                 request.Headers.TryAddWithoutValidation("Authorization", auth);
+            }
+            else if (_targetApiKey != null)
+            {
+                string bearer = _targetApiKey.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+                    ? _targetApiKey
+                    : "Bearer " + _targetApiKey;
+                request.Headers.TryAddWithoutValidation("Authorization", bearer);
             }
 
             using HttpResponseMessage response = await _httpClient.SendAsync(request, ct);
