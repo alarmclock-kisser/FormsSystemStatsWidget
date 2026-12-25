@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
@@ -21,16 +22,17 @@ namespace FormsSystemStatsWidget.Forms
         private const int DefaultAsrPort = 7023;
         private const int DefaultAsrProxyPort = 9000;
         private const int AsrStartupTimeoutSeconds = 120;
+        private const int AsrOutputTailLines = 60;
 
         private Process? _asrServerProcess;
         private bool _suppressAsrSettingsSave;
 
         /// <summary>
-        /// Set while the ASR load flow enables the bridge route programmatically:
-        /// suppresses the ContextMenuStrip close inside EnableBridgeRouteAsync so
-        /// clicking an ASR sub-item does not collapse the menu.
+        /// Ring buffer of the ASR llama-server's stdout/stderr lines. Kept so a
+        /// failed startup can show the user the actual llama-server error instead
+        /// of failing silently.
         /// </summary>
-        private volatile bool _suppressBridgeMenuCloseForAsr;
+        private readonly List<string> _asrServerOutputTail = [];
 
         private ToolStripMenuItem? _menuAsrHost;
         private ToolStripComboBox? _comboAsrModels;
@@ -299,17 +301,14 @@ namespace FormsSystemStatsWidget.Forms
             this.Cursor = Cursors.WaitCursor;
             try
             {
+                // Pure attach/start: wires the transcriber to the ASR server only.
+                // The Ollama bridge route is deliberately NOT touched here - the
+                // user controls it separately (and the OpenAI proxy is the usual
+                // way an ASR server is used alongside a main model).
                 bool ok = await this.AttachOrStartAsrAsync(confirmWhenStarting: true);
                 Logger.Log(ok
                     ? "[Asr] Load/Attach finished: ASR server ready."
                     : "[Asr] Load/Attach finished: no ASR server available.");
-
-                if (ok)
-                {
-                    // A loaded ASR server is only useful through the bridge: make
-                    // sure audio forwarding and the Ollama bridge route are on.
-                    await this.EnableBridgeForAsrAsync();
-                }
             }
             catch (Exception ex)
             {
@@ -483,44 +482,6 @@ namespace FormsSystemStatsWidget.Forms
             this.SaveAsrSettings();
         }
 
-        /// <summary>
-        /// Turns on the Ollama bridge route for a freshly loaded/attached ASR
-        /// server: checks "ASR Audio Forwarding" and, when the bridge is not
-        /// running yet, enables it. The context menu stays open (the bridge
-        /// enable path normally closes it for manual clicks).
-        /// </summary>
-        private async Task EnableBridgeForAsrAsync()
-        {
-            if (this._menuAsrForwarding != null && this._menuAsrForwarding.Checked != true)
-            {
-                this._menuAsrForwarding.Checked = true; // persists via SaveAsrSettings
-            }
-
-            var item = this.rerouteAPILlamacppOllamaToolStripMenuItem;
-            if (item.Checked)
-            {
-                return;
-            }
-
-            // Drive the bridge enable directly instead of via the CheckedChanged
-            // event: the event handler is async-void and would close the context
-            // menu (suppressed here anyway) - calling it synchronously keeps the
-            // menu open and lets us await the outcome deterministically.
-            item.CheckedChanged -= this.rerouteAPILlamacppOllamaToolStripMenuItem_CheckedChanged;
-            item.Checked = true;
-            item.CheckedChanged += this.rerouteAPILlamacppOllamaToolStripMenuItem_CheckedChanged;
-
-            this._suppressBridgeMenuCloseForAsr = true;
-            try
-            {
-                await this.EnableBridgeRouteAsync(item);
-            }
-            finally
-            {
-                this._suppressBridgeMenuCloseForAsr = false;
-            }
-        }
-
         private async void AsrForwarding_CheckedChanged(object? sender, EventArgs e)
         {
             this.SaveAsrSettings();
@@ -623,6 +584,7 @@ namespace FormsSystemStatsWidget.Forms
                 }
             }
 
+            Logger.Log($"[Asr] Starting ASR llama-server on port {port}: {command}");
             this.StartAsrServerProcess(command);
 
             // llama-server binds the port only after the model is loaded - poll /health.
@@ -640,7 +602,22 @@ namespace FormsSystemStatsWidget.Forms
 
                 if (this._asrServerProcess != null && this._asrServerProcess.HasExited)
                 {
-                    Logger.Log($"[Asr] ASR server process exited during startup (exit code {this._asrServerProcess.ExitCode}).");
+                    // Surface the real llama-server error (bad flag, missing file,
+                    // OOM, ...) instead of failing silently after the wait cursor.
+                    int exitCode = -1;
+                    try { exitCode = this._asrServerProcess.ExitCode; } catch { }
+                    string tail = this.GetAsrServerOutputTailText();
+                    Logger.Log($"[Asr] ASR server process exited during startup (exit code {exitCode}).{Environment.NewLine}{tail}");
+                    if (confirmWhenStarting)
+                    {
+                        _ = MessageBox.Show(
+                            this,
+                            $"The ASR llama-server exited during startup (exit code {exitCode}).{Environment.NewLine}{Environment.NewLine}{tail}",
+                            "ASR Server Error",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Error);
+                    }
+
                     return false;
                 }
 
@@ -648,6 +625,17 @@ namespace FormsSystemStatsWidget.Forms
             }
 
             Logger.Log($"[Asr] ASR server did not become reachable on port {port} within {AsrStartupTimeoutSeconds}s.");
+            if (confirmWhenStarting)
+            {
+                _ = MessageBox.Show(
+                    this,
+                    $"The ASR llama-server did not answer /health on port {port} within {AsrStartupTimeoutSeconds}s.{Environment.NewLine}{Environment.NewLine}" +
+                    "Check the log ([Asr] lines) for the server output - common causes: model still loading, wrong port, or unsupported flags.",
+                    "ASR Server Timeout",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+            }
+
             return false;
         }
 
@@ -728,9 +716,45 @@ namespace FormsSystemStatsWidget.Forms
                 ? trimmed[(executableName.Length + 1)..]
                 : string.Empty;
 
+            // llama-server must be resolvable: prefer PATH, fall back to the image
+            // path of an already running llama-server.exe (the widget's own model
+            // load uses the same bare name, but a machine may run its servers from
+            // a folder that is not on PATH).
+            string fileName = executableName;
+            this._asrServerProcess = this.TryStartAsrProcess(fileName, arguments);
+            if (this._asrServerProcess == null)
+            {
+                string? fallbackExe = FindRunningLlamaServerExePath();
+                if (fallbackExe != null && !string.Equals(fallbackExe, fileName, StringComparison.OrdinalIgnoreCase))
+                {
+                    Logger.Log($"[Asr] 'llama-server' not resolvable via PATH - using the image path of a running llama-server.exe: {fallbackExe}");
+                    this._asrServerProcess = this.TryStartAsrProcess(fallbackExe, arguments);
+                }
+
+                if (this._asrServerProcess == null)
+                {
+                    throw new InvalidOperationException(
+                        "Could not start 'llama-server': it was not found on PATH and no running llama-server.exe " +
+                        "instance provided a fallback path. Add the llama.cpp folder to PATH (or start one llama-server " +
+                        "instance manually) and try again.");
+                }
+            }
+
+            this._asrServerProcess.BeginOutputReadLine();
+            this._asrServerProcess.BeginErrorReadLine();
+            Logger.Log($"[Asr] Started ASR llama-server on port {this.GetAsrPortFromUi()}.");
+        }
+
+        /// <summary>
+        /// Starts one ASR llama-server process (or null when the executable could not
+        /// be resolved/started). Output/error lines are captured into the tail buffer
+        /// so a failed startup can report the actual llama-server error to the user.
+        /// </summary>
+        private Process? TryStartAsrProcess(string fileName, string arguments)
+        {
             var startInfo = new ProcessStartInfo
             {
-                FileName = executableName,
+                FileName = fileName,
                 Arguments = arguments,
                 UseShellExecute = false,
                 RedirectStandardOutput = true,
@@ -739,22 +763,51 @@ namespace FormsSystemStatsWidget.Forms
                 WindowStyle = ProcessWindowStyle.Hidden
             };
 
-            this._asrServerProcess = new Process
+            var process = new Process
             {
                 StartInfo = startInfo,
                 EnableRaisingEvents = true
             };
-            this._asrServerProcess.OutputDataReceived += this.HandleAsrServerOutputDataReceived;
-            this._asrServerProcess.ErrorDataReceived += this.HandleAsrServerOutputDataReceived;
+            process.OutputDataReceived += this.HandleAsrServerOutputDataReceived;
+            process.ErrorDataReceived += this.HandleAsrServerOutputDataReceived;
 
-            if (!this._asrServerProcess.Start())
+            try
             {
-                throw new InvalidOperationException("ASR llama-server process could not be started.");
+                if (!process.Start())
+                {
+                    return null;
+                }
+            }
+            catch (Exception ex)
+            {
+                Logger.Log($"[Asr] Failed to start '{fileName}': {ex.Message}");
+                return null;
             }
 
-            this._asrServerProcess.BeginOutputReadLine();
-            this._asrServerProcess.BeginErrorReadLine();
-            Logger.Log($"[Asr] Started ASR llama-server on port {this.GetAsrPortFromUi()}.");
+            return process;
+        }
+
+        /// <summary>Image path of any running llama-server.exe, or null when none runs.</summary>
+        private static string? FindRunningLlamaServerExePath()
+        {
+            foreach (Process proc in WidgetStatics.GetLlamaServerProcesses())
+            {
+                try
+                {
+                    string? path = proc.MainModule?.FileName;
+                    if (!string.IsNullOrWhiteSpace(path) &&
+                        path.EndsWith("llama-server.exe", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return path;
+                    }
+                }
+                catch
+                {
+                    // Protected process - skip.
+                }
+            }
+
+            return null;
         }
 
         private void HandleAsrServerOutputDataReceived(object sender, DataReceivedEventArgs e)
@@ -765,9 +818,27 @@ namespace FormsSystemStatsWidget.Forms
                 return;
             }
 
+            lock (this._asrServerOutputTail)
+            {
+                this._asrServerOutputTail.Add(line);
+                while (this._asrServerOutputTail.Count > AsrOutputTailLines)
+                {
+                    this._asrServerOutputTail.RemoveAt(0);
+                }
+            }
+
             if (!this.toolStripMenuItem_hideCmd.Checked)
             {
                 Logger.Log($"[Asr] {line}");
+            }
+        }
+
+        /// <summary>Captured llama-server output tail, for error dialogs after a failed start.</summary>
+        private string GetAsrServerOutputTailText()
+        {
+            lock (this._asrServerOutputTail)
+            {
+                return string.Join(Environment.NewLine, this._asrServerOutputTail);
             }
         }
 
@@ -776,6 +847,11 @@ namespace FormsSystemStatsWidget.Forms
             if (this._asrServerProcess == null)
             {
                 return;
+            }
+
+            lock (this._asrServerOutputTail)
+            {
+                this._asrServerOutputTail.Clear();
             }
 
             try
