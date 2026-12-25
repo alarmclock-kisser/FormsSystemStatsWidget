@@ -23,7 +23,7 @@ namespace FormsSystemStatsWidget.Core
         Whisper = 1,
 
         /// <summary>
-        /// Omni/audio LLM via mtmd (Qwen-Omni, Kimi-Audio, Ultravox, Voxtral, ...).
+        /// Omni/audio LLM via mtmd (Qwen-Omni, Kimi-Audio, Ultravox, Voxtral, Gemma-4, ...).
         /// Transcribed via chat completions with an audio content part; may need an mmproj.
         /// </summary>
         OmniMtmd = 2,
@@ -81,6 +81,13 @@ namespace FormsSystemStatsWidget.Core
         [GeneratedRegex(@"(?i)whisper|gtts|mtsz|sense[-_ ]?voice|senx")]
         private static partial Regex AsrWhisperRegex();
 
+        /// <summary>
+        /// Gemma-4 audio-family keywords: gemma-4-e2b, gemma-4-e4b, gemma-4-12b.
+        /// These are mtmd audio models that need their mmproj file to transcribe audio.
+        /// </summary>
+        [GeneratedRegex(@"(?i)gemma[-_. ]?4[-_. ]?(e2b|e4b|12b)")]
+        private static partial Regex AsrGemmaRegex();
+
         /// <summary>Generic audio keywords as a last resort (ASR, audio, speech).</summary>
         [GeneratedRegex(@"(?i)\basr\b|\baudio\b|speech")]
         private static partial Regex AsrGenericRegex();
@@ -88,6 +95,7 @@ namespace FormsSystemStatsWidget.Core
         /// <summary>
         /// Detects the ASR model kind from the model name and/or its root folder name.
         /// LFM3 keywords win over Omni (LFM3-Omni matches both), Omni over Whisper;
+        /// Gemma-4 (e2b/e4b/12b) is an mtmd audio family that needs its mmproj;
         /// generic audio keywords default to Whisper.
         /// </summary>
         internal static AsrModelKind DetectAsrKind(string? modelName, string? rootDirName = null)
@@ -96,6 +104,11 @@ namespace FormsSystemStatsWidget.Core
             if (AsrLfm3Regex().IsMatch(haystack))
             {
                 return AsrModelKind.Lfm3;
+            }
+
+            if (AsrGemmaRegex().IsMatch(haystack))
+            {
+                return AsrModelKind.OmniMtmd;
             }
 
             if (AsrOmniRegex().IsMatch(haystack))

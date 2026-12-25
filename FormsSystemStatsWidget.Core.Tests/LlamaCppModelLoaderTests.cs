@@ -371,6 +371,22 @@ public sealed class LlamaCppModelLoaderTests : IDisposable
     }
 
     [TestMethod]
+    public void DetectAsrKind_GemmaFamily_IsOmniMtmd()
+    {
+        Assert.AreEqual(AsrModelKind.OmniMtmd, LlamaCppModelLoader.DetectAsrKind("gemma-4-e2b-it"));
+        Assert.AreEqual(AsrModelKind.OmniMtmd, LlamaCppModelLoader.DetectAsrKind("gemma-4-e4b-q4_k_m"));
+        Assert.AreEqual(AsrModelKind.OmniMtmd, LlamaCppModelLoader.DetectAsrKind("gemma-4-12b-it-qat-q4_0"));
+        Assert.AreEqual(AsrModelKind.OmniMtmd, LlamaCppModelLoader.DetectAsrKind("Gemma-4-12B-q8_0-Google"));
+        // Detected from the folder name alone.
+        Assert.AreEqual(AsrModelKind.OmniMtmd, LlamaCppModelLoader.DetectAsrKind("model.gguf", "gemma-4-e4b"));
+        // Other Gemma variants (coders, other sizes, Gemma 3) are not audio models.
+        Assert.AreEqual(AsrModelKind.None, LlamaCppModelLoader.DetectAsrKind("gemma-4-coder-v6"));
+        Assert.AreEqual(AsrModelKind.None, LlamaCppModelLoader.DetectAsrKind("gemma-4-27b-it"));
+        Assert.AreEqual(AsrModelKind.None, LlamaCppModelLoader.DetectAsrKind("gemma-4-120b"));
+        Assert.AreEqual(AsrModelKind.None, LlamaCppModelLoader.DetectAsrKind("gemma-3-12b-it"));
+    }
+
+    [TestMethod]
     public void DetectAsrKind_GenericAudioKeyword_DefaultsToWhisper()
     {
         Assert.AreEqual(AsrModelKind.Whisper, LlamaCppModelLoader.DetectAsrKind("my-audio-model"));
@@ -453,6 +469,27 @@ public sealed class LlamaCppModelLoaderTests : IDisposable
         StringAssert.Contains(command!, "-c 8192");
         StringAssert.Contains(command!, "--mmproj");
         StringAssert.Contains(command!, "mmproj-LFM3-Audio-2B-Q8_0.gguf");
+    }
+
+    [TestMethod]
+    public void GetAsrModelLoadCommand_Gemma_AttachesMmprojAndLargerContext()
+    {
+        string root = Path.Combine(_modelsDir, "gemma-4-12b-it-qat-q4_0");
+        Directory.CreateDirectory(root);
+        File.WriteAllBytes(Path.Combine(root, "gemma-4-12b-it-qat-q4_0.gguf"), []);
+        File.WriteAllBytes(Path.Combine(root, "mmproj-gemma-4-12b-it-qat-q4_0.gguf"), []);
+
+        // Gemma-4 audio variants must show up in the ASR model list ...
+        var audioModels = LlamaCppModelLoader.GetAudioModels();
+        Assert.AreEqual(1, audioModels.Count);
+        Assert.AreEqual(AsrModelKind.OmniMtmd, audioModels[0].AsrKind);
+
+        // ... and their load command carries the mmproj file plus the larger context.
+        string? command = LlamaCppModelLoader.GetAsrModelLoadCommand("gemma-4-12b-it-qat-q4_0", 7023);
+
+        Assert.IsNotNull(command);
+        StringAssert.Contains(command!, "-c 8192");
+        StringAssert.Contains(command!, $"--mmproj \"{Path.Combine(root, "mmproj-gemma-4-12b-it-qat-q4_0.gguf")}\"");
     }
 
     [TestMethod]

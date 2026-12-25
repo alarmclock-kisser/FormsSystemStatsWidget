@@ -61,7 +61,7 @@ namespace FormsSystemStatsWidget.Forms
             {
                 Size = new Size(240, 23),
                 DropDownStyle = ComboBoxStyle.DropDown,
-                ToolTipText = "Audio (ASR) model for the front-end server. Detected from the GGUF folder by name (whisper, omni, ultravox, ...)."
+                ToolTipText = "Audio (ASR) model for the front-end server. Detected from the GGUF folder by name (whisper, omni, ultravox, gemma-4 e2b/e4b/12b, ...). Models with an mmproj file load it automatically."
             };
             this._comboAsrModels.SelectedIndexChanged += this.ComboAsrModels_SelectedIndexChanged;
 
