@@ -289,6 +289,11 @@ namespace FormsSystemStatsWidget.Core
         public static async Task<AsrReplaceResult> ReplaceAudioWithTranscriptsAsync(
             JsonArray messages, CancellationToken ct = default)
         {
+            Logger.LogCallWithArgs("[AsrBridge] Replacing audio payloads",
+                ("messageCount", messages.Count),
+                ("asrServer", AsrBaseUrl),
+                ("modelFamily", AsrModelFamily ?? "<generic>"));
+
             var transcripts = new List<string>();
             var errors = new List<string>();
             int payloadCount = 0;
@@ -575,26 +580,52 @@ namespace FormsSystemStatsWidget.Core
                     request["max_tokens"] = EstimateTranscriptionMaxTokens(audio);
                 }
 
+                Logger.LogCallWithArgs("[AsrBridge] Chat fallback request",
+                    ("url", $"{AsrBaseUrl}/v1/chat/completions"),
+                    ("audioBytes", audio.Data.Length),
+                    ("format", audio.Format),
+                    ("gemmaFamily", gemmaFamily),
+                    ("maxTokens", gemmaFamily ? request["max_tokens"]?.ToString() : "<none>"),
+                    ("promptChars", textPrompt.Length));
+
                 using StringContent content = new(request.ToJsonString(), Encoding.UTF8, "application/json");
                 using HttpResponseMessage response = await client.PostAsync(
                     $"{AsrBaseUrl}/v1/chat/completions", content, ct);
 
                 if (!response.IsSuccessStatusCode)
                 {
-                    Logger.Log($"[AsrBridge] Chat fallback answered HTTP {(int)response.StatusCode}.");
+                    string errorBody = await response.Content.ReadAsStringAsync(ct);
+                    Logger.LogError($"[AsrBridge] Chat fallback answered HTTP {(int)response.StatusCode}: {TruncateForLog(errorBody)}");
                     return null;
                 }
 
                 string body = await response.Content.ReadAsStringAsync(ct);
                 JsonNode? parsed = JsonNode.Parse(body);
                 JsonNode? messageContent = parsed?["choices"]?[0]?["message"]?["content"];
+                string? finishReason = parsed?["choices"]?[0]?["finish_reason"]?.ToString();
+
+                // Log the finish reason: an empty transcript with finish_reason=length
+                // is the classic Gemma-4 thinking-model symptom (reply stuck in
+                // reasoning_content) - having it in the log makes that diagnosable.
+                Logger.LogCallWithArgs("[AsrBridge] Chat fallback response",
+                    ("finishReason", finishReason ?? "<none>"),
+                    ("bodyBytes", body.Length),
+                    ("contentNull", messageContent is null));
+
                 return ExtractMessageText(messageContent);
             }
             catch (Exception ex)
             {
-                Logger.Log($"[AsrBridge] Chat fallback failed: {ex.Message}");
+                Logger.LogException(ex, "[AsrBridge] Chat fallback failed");
                 return null;
             }
+        }
+
+        /// <summary>Truncates a string for log output (max 500 chars, single line).</summary>
+        private static string TruncateForLog(string s)
+        {
+            s = s.Replace('\r', ' ').Replace('\n', ' ');
+            return s.Length <= 500 ? s : string.Concat(s.AsSpan(0, 500), $"... (+{s.Length - 500} chars)");
         }
 
         /// <summary>
@@ -661,13 +692,37 @@ namespace FormsSystemStatsWidget.Core
         /// the widget attaches to that existing instance instead of starting a
         /// new llama-server process on the same port.
         /// </summary>
+        /// <summary>
+        /// Dedup state for probe-failure logging: the widget's startup loop probes
+        /// every second, so identical consecutive failures are logged at most once
+        /// per 10 seconds per port (first failure is always logged in full).
+        /// </summary>
+        private static int _lastProbeFailureLogPort = -1;
+        private static DateTime _lastProbeFailureLogUtc = DateTime.MinValue;
+
+        private static bool ShouldLogProbeFailure(int port)
+        {
+            DateTime now = DateTime.UtcNow;
+            bool samePortAsLast = _lastProbeFailureLogPort == port;
+            if (samePortAsLast && (now - _lastProbeFailureLogUtc).TotalSeconds < 10)
+            {
+                return false;
+            }
+
+            _lastProbeFailureLogPort = port;
+            _lastProbeFailureLogUtc = now;
+            return true;
+        }
+
         public static async Task<(bool Reachable, bool ViaHttps)> ProbeServerAsync(int port, CancellationToken ct = default)
         {
             if (port <= 0)
             {
+                Logger.LogCallWithArgs("[AsrBridge] Server probe skipped - invalid port", ("port", port));
                 return (false, false);
             }
 
+            bool loggedFailureThisRound = false;
             foreach (bool viaHttps in new[] { false, true })
             {
                 try
@@ -675,17 +730,43 @@ namespace FormsSystemStatsWidget.Core
                     using HttpClient client = HandlerOverrideForTest is not null
                         ? new HttpClient(HandlerOverrideForTest)
                         : CreateProbeClient(viaHttps);
-                    using HttpResponseMessage response = await client.GetAsync(
-                        $"http{(viaHttps ? "s" : "")}://localhost:{port}/health", ct);
+                    string url = $"http{(viaHttps ? "s" : "")}://localhost:{port}/health";
+                    using HttpResponseMessage response = await client.GetAsync(url, ct);
                     if (response.IsSuccessStatusCode)
                     {
+                        // Log only the successful probe (the startup loop calls this
+                        // every second; logging every miss would flood the log).
+                        Logger.LogCallWithArgs("[AsrBridge] Server probe succeeded",
+                            ("url", url),
+                            ("status", (int)response.StatusCode));
                         return (true, viaHttps);
                     }
+
+                    if (ShouldLogProbeFailure(port))
+                    {
+                        loggedFailureThisRound = true;
+                        Logger.LogCallWithArgs("[AsrBridge] Server probe answered non-success",
+                            ("url", url),
+                            ("status", (int)response.StatusCode));
+                    }
                 }
-                catch
+                catch (Exception ex)
                 {
                     // Scheme not answering (or TLS mismatch) - try the other one.
+                    if (ShouldLogProbeFailure(port))
+                    {
+                        loggedFailureThisRound = true;
+                        Logger.LogCallWithArgs("[AsrBridge] Server probe exception",
+                            ("scheme", viaHttps ? "https" : "http"),
+                            ("port", port),
+                            ("error", ex.GetType().Name + ": " + ex.Message));
+                    }
                 }
+            }
+
+            if (loggedFailureThisRound)
+            {
+                Logger.LogWarning($"[AsrBridge] No server answered /health on port {port} (http and https probed).");
             }
 
             return (false, false);

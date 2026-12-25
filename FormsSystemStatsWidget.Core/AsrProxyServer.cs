@@ -91,6 +91,15 @@ namespace FormsSystemStatsWidget.Core
                 string path = ctx.Request.Url?.AbsolutePath ?? "";
                 string method = ctx.Request.HttpMethod;
 
+                // Detailed request tracing: every proxied call is logged with its
+                // method/path/content-length so the debug log shows the full call
+                // graph (client -> proxy -> ASR -> target server).
+                Logger.LogCallWithArgs("[AsrProxy] Request received",
+                    ("method", method),
+                    ("path", path),
+                    ("contentLength", ctx.Request.ContentLength64),
+                    ("remote", ctx.Request.RemoteEndPoint?.ToString()));
+
                 if (method == "OPTIONS")
                 {
                     await HandleOptionsAsync(ctx);
@@ -110,11 +119,12 @@ namespace FormsSystemStatsWidget.Core
                 }
 
                 // Unknown endpoint - 404
+                Logger.LogWarning($"[AsrProxy] Unknown endpoint {method} {path} - answering 404.");
                 await WriteJsonAsync(ctx, HttpStatusCode.NotFound, new { error = "Not found" });
             }
             catch (Exception ex)
             {
-                Logger.Log($"[AsrProxy] Request error: {ex.Message}");
+                Logger.LogException(ex, "[AsrProxy] Request error");
                 await WriteJsonAsync(ctx, HttpStatusCode.InternalServerError, new { error = ex.Message });
             }
         }
@@ -138,8 +148,15 @@ namespace FormsSystemStatsWidget.Core
             string body = await ReadBodyAsync(ctx.Request);
             JsonNode? json = JsonNode.Parse(body);
 
+            Logger.LogCallWithArgs("[AsrProxy] Chat completion parsed",
+                ("bodyBytes", body.Length),
+                ("model", json?["model"]?.ToString()),
+                ("stream", json?["stream"]?.ToString() ?? "false"),
+                ("messageCount", json?["messages"] is JsonArray incomingMessages ? incomingMessages.Count : 0));
+
             if (json?["messages"] is not JsonArray messages)
             {
+                Logger.LogWarning("[AsrProxy] Request has no 'messages' array - answering 400.");
                 await WriteJsonAsync(ctx, HttpStatusCode.BadRequest, new { error = "Missing 'messages' array" });
                 return;
             }
@@ -148,10 +165,14 @@ namespace FormsSystemStatsWidget.Core
             AsrReplaceResult asrResult = await LlamaAsrTranscriber.ReplaceAudioWithTranscriptsAsync(messages, ct);
             if (!asrResult.Success)
             {
-                Logger.Log($"[AsrProxy] ASR replacement failed: {asrResult.Error}");
+                Logger.LogError($"[AsrProxy] ASR replacement failed: {asrResult.Error}");
                 await WriteJsonAsync(ctx, HttpStatusCode.BadGateway, new { error = asrResult.Error });
                 return;
             }
+
+            Logger.LogCallWithArgs("[AsrProxy] ASR replacement done",
+                ("audioPayloads", asrResult.AudioPayloadCount),
+                ("transcribed", asrResult.TranscribedCount));
 
             // Forward the modified request to the llama-server.
             JsonObject forward = (JsonObject)json.DeepClone();
@@ -172,6 +193,7 @@ namespace FormsSystemStatsWidget.Core
             if (!string.IsNullOrWhiteSpace(auth))
             {
                 request.Headers.TryAddWithoutValidation("Authorization", auth);
+                Logger.Log("[AsrProxy] Forwarding with the client's Authorization header.");
             }
             else if (_targetApiKey != null)
             {
@@ -179,12 +201,22 @@ namespace FormsSystemStatsWidget.Core
                     ? _targetApiKey
                     : "Bearer " + _targetApiKey;
                 request.Headers.TryAddWithoutValidation("Authorization", bearer);
+                Logger.Log("[AsrProxy] Forwarding with the configured target API key (client sent none).");
+            }
+            else
+            {
+                Logger.Log("[AsrProxy] Forwarding without Authorization (client sent none, none configured).");
             }
 
+            Logger.LogCallWithArgs("[AsrProxy] Forwarding to target", ("url", $"{TargetBaseUrl}/v1/chat/completions"));
             using HttpResponseMessage response = await _httpClient.SendAsync(request, ct);
 
             // 1:1 response pass-through.
             byte[] responseBody = await response.Content.ReadAsByteArrayAsync(ct);
+            Logger.LogCallWithArgs("[AsrProxy] Target answered",
+                ("status", (int)response.StatusCode),
+                ("responseBytes", responseBody.Length));
+
             ctx.Response.StatusCode = (int)response.StatusCode;
             ctx.Response.ContentType = response.Content.Headers.ContentType?.ToString() ?? "application/json";
             foreach (var header in response.Content.Headers)

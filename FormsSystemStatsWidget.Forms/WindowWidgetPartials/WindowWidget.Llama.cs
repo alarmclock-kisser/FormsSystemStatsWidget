@@ -1109,6 +1109,13 @@ namespace FormsSystemStatsWidget.Forms
                 ? trimmed[(executableName.Length + 1)..]
                 : string.Empty;
 
+            // Detailed start tracing: the exact command line is the first thing to
+            // check when a model load fails (wrong -c, missing --jinja, bad path).
+            Logger.LogCallWithArgs("[Llama] Starting llama-server process",
+                ("executable", executableName),
+                ("arguments", arguments),
+                ("captureOutput", true));
+
             // Always redirect the stream so tokens/sec can be parsed at any time.
             // Windows does not allow attaching to it later.
             bool captureOutput = true;
@@ -1132,6 +1139,8 @@ namespace FormsSystemStatsWidget.Forms
             {
                 throw new InvalidOperationException("llama-server process could not be started.");
             }
+
+            Logger.LogCallWithArgs("[Llama] llama-server process started", ("pid", this._llamaServerProcess.Id));
 
             this.OpenDebugConsoleIfRequested(hideCmd);
 
