@@ -1,6 +1,5 @@
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Options;
 using RoFMLogger;
 
 namespace FormsSystemStatsWidget.Forms
@@ -42,17 +41,41 @@ namespace FormsSystemStatsWidget.Forms
             // app and whose shutdown hook saves a snapshot into the repository
             // log folder. LogDirectory stays empty in appsettings so the logger
             // resolves it relative to the executable (bin/.../Logs).
+            //
+            // appsettings.json is expected next to the executable (that is where
+            // the build/publish places it). When it is missing - e.g. the exe was
+            // copied somewhere on its own - a default file is created there on the
+            // fly instead of refusing to start. The widget must never die over
+            // configuration, so loading is fully fault-tolerant.
             var serviceCollection = new ServiceCollection();
 
-            IConfiguration configuration = new ConfigurationBuilder()
-                .SetBasePath(AppContext.BaseDirectory)
-                .AddJsonFile("appsettings.json", optional: false, reloadOnChange: false)
-                .Build();
+            RollingFileMemoryLoggerOptions loggerOptions = new();
+            string appSettingsPath = System.IO.Path.Combine(AppContext.BaseDirectory, "appsettings.json");
+            try
+            {
+                if (!System.IO.File.Exists(appSettingsPath))
+                {
+                    System.IO.File.WriteAllText(appSettingsPath, DefaultAppSettingsJson);
+                }
 
-            serviceCollection.Configure<RollingFileMemoryLoggerOptions>(configuration.GetSection("LoggerSettings"));
+                IConfiguration configuration = new ConfigurationBuilder()
+                    .SetBasePath(AppContext.BaseDirectory)
+                    .AddJsonFile("appsettings.json", optional: true, reloadOnChange: false)
+                    .Build();
+
+                configuration.GetSection("LoggerSettings").Bind(loggerOptions);
+            }
+            catch (Exception ex)
+            {
+                // Unreadable/locked file or read-only directory: continue with the
+                // built-in defaults so the widget still starts and logs.
+                Console.WriteLine($"[FSSWidget] appsettings.json could not be loaded ({appSettingsPath}): {ex.Message}");
+            }
+
+            serviceCollection.AddSingleton(loggerOptions);
             serviceCollection.AddSingleton<RollingFileMemoryLogger>(sp =>
             {
-                RollingFileMemoryLoggerOptions options = sp.GetRequiredService<IOptions<RollingFileMemoryLoggerOptions>>().Value;
+                RollingFileMemoryLoggerOptions options = sp.GetRequiredService<RollingFileMemoryLoggerOptions>();
 
                 // Resolve the repository root (walks up from the executable looking
                 // for .git / *.slnx) so log files are written into a repo subfolder
@@ -113,6 +136,46 @@ namespace FormsSystemStatsWidget.Forms
 
             logger.ClearLogs();
         }
+
+        /// <summary>
+        /// Default appsettings.json written next to the executable when the file is
+        /// missing (e.g. a copied exe). Mirrors the repository's appsettings.json so
+        /// the logger behaves identically to a full build/publish.
+        /// </summary>
+        private const string DefaultAppSettingsJson = """
+            {
+              "LoggerSettings": {
+                "MaxLogEntries": 65536,
+                "UseRingBuffer": true,
+                "LogDirectory": "",
+                "CreateLogFile": true,
+                "MaxLogFiles": 16,
+                "MaxRepositoryLogFiles": 16,
+                "Silent": false,
+                "LogTimestampFormat": "HH-mm-ss.fff",
+                "FileTimestampFormat": "yyyy-MM-dd_HH-mm-ss",
+                "LogFileBaseName": "FSSWidget_Log_",
+                "LogFileExtension": ".log",
+                "EchoToConsole": null,
+                "EchoToConsoleKeyPhrases": [
+                  "[SUCCESS]",
+                  "[ERROR]",
+                  "[WARN",
+                  "Exception:"
+                ],
+                "SaveToRepository": true,
+                "SaveToRepositoryCustomFilePath": null,
+                "ExceptionPrintSettings": {
+                  "InnerExceptionMaxDepth": 5,
+                  "InnerExceptionAppendStackTrace": true,
+                  "InnerExceptionAsSingleLine": false,
+                  "InnerExceptionOpeningBracket": "(",
+                  "InnerExceptionClosingBracket": ")",
+                  "InnerExceptionSeparator": " | "
+                }
+              }
+            }
+            """;
 
         /// <summary>
         /// Walks up from <paramref name="startDirectory"/> looking for a repository
