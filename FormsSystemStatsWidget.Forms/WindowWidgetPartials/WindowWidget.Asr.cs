@@ -438,7 +438,13 @@ namespace FormsSystemStatsWidget.Forms
                 && File.Exists(certPath) && File.Exists(keyPath);
             if (!string.IsNullOrWhiteSpace(certPath) && !string.IsNullOrWhiteSpace(keyPath) && !useSsl)
             {
-                Logger.LogWarning($"[AsrProxy] SSL cert/key path missing ({certPath} / {keyPath}) - starting plain HTTP only.");
+                // Name the exact file that is missing so a typo in one of the two
+                // paths is immediately visible in the log (the proxy then serves
+                // plain HTTP and https:// clients get a TLS-handshake error).
+                string missing = !File.Exists(certPath)
+                    ? $"certificate file not found: '{certPath}'"
+                    : $"key file not found: '{keyPath}'";
+                Logger.LogWarning($"[AsrProxy] SSL not enabled - {missing}. Starting plain HTTP only; https:// clients will fail on this port.");
             }
 
             try

@@ -86,6 +86,19 @@ namespace FormsSystemStatsWidget.Forms
                     ? System.IO.Path.Combine(repoRoot, "Logs")
                     : System.IO.Path.Combine(AppContext.BaseDirectory, "Logs");
 
+                // The resolved location is not always writable - e.g. a published
+                // copy running from Program Files without elevation cannot create
+                // "C:\Program Files (x86)\FSSWidget\Logs" (the RoFMLogger init then
+                // fails with "Access to the path ... is denied"). Fall back to
+                // %LocalAppData%\FormsSystemStatsWidget\Logs, which is always
+                // writable for the current user.
+                if (!IsDirectoryWritable(repoLogsDir))
+                {
+                    repoLogsDir = System.IO.Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "FormsSystemStatsWidget", "Logs");
+                }
+
                 if (string.IsNullOrWhiteSpace(options.LogDirectory))
                 {
                     options.LogDirectory = repoLogsDir;
@@ -198,6 +211,26 @@ namespace FormsSystemStatsWidget.Forms
             }
 
             return null;
+        }
+
+        /// <summary>
+        /// True when <paramref name="directory"/> can be created (if missing) and
+        /// written to - used to pick a log location the app can actually use.
+        /// </summary>
+        private static bool IsDirectoryWritable(string directory)
+        {
+            try
+            {
+                Directory.CreateDirectory(directory);
+                string probe = System.IO.Path.Combine(directory, $".write-test-{Guid.NewGuid():N}");
+                System.IO.File.WriteAllText(probe, string.Empty);
+                System.IO.File.Delete(probe);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
     }
 }

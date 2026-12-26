@@ -211,6 +211,18 @@ namespace FormsSystemStatsWidget.Core
                 return;
             }
 
+            // A TLS ClientHello aimed at this plain-HTTP port shows up as binary
+            // garbage starting with the TLS handshake record byte (0x16). That
+            // happens when a client uses https:// against a port that was started
+            // without an SSL certificate (e.g. wrong/missing Proxy SSL Cert/Key
+            // paths) - log an actionable hint instead of a generic 400.
+            if (headerLines[0].Length > 0 && headerLines[0][0] == '\u0016')
+            {
+                Logger.LogWarning("[AsrProxy] Client sent a TLS handshake (https://) to a plain-HTTP port - this port serves HTTP only. Set 'Proxy SSL Cert (PEM)' and 'Proxy SSL Key (PEM)' to existing files to serve HTTPS here, or use http:// on the client.");
+                await WriteResponseAsync(stream, HttpStatusCode.BadRequest, "application/json", JsonSerializer.Serialize(new { error = "HTTPS is not configured on this port" }));
+                return;
+            }
+
             string[] requestParts = headerLines[0].Split(' ', 3);
             if (requestParts.Length < 2)
             {
