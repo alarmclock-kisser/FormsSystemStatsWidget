@@ -35,6 +35,24 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- The OnnxGenaiServer is a Web-SDK project whose appsettings.json is included
+         as publish content by default; it flows through the ProjectReference into
+         this publish and collides with the Forms appsettings.json (NETSDK1152).
+         A standalone OnnxGenaiServer publish still ships its own appsettings.json;
+         only this (single-file) publish drops the duplicate. -->
+    <Content Remove="..\FormsSystemStatsWidget.OnnxGenaiServer\appsettings.json" />
+    <None Remove="..\FormsSystemStatsWidget.OnnxGenaiServer\appsettings.json" />
+  </ItemGroup>
+
+  <Target Name="RemoveOnnxGenaiSettingsFromPublish" AfterTargets="ComputeResolvedFilesToPublishList">
+    <ItemGroup>
+      <_OnnxSettingsInPublish Include="@(ResolvedFileToPublish)" Condition="$([System.String]::Copy('%(ResolvedFileToPublish.FullPath)').EndsWith('FormsSystemStatsWidget.OnnxGenaiServer\appsettings.json'))" />
+      <ResolvedFileToPublish Remove="@(_OnnxSettingsInPublish)" />
+      <_OnnxSettingsInPublish Remove="@(_OnnxSettingsInPublish)" />
+    </ItemGroup>
+  </Target>
+
+  <ItemGroup>
     <PackageReference Include="OpenHardwareMonitorLib" Version="1.0.9513" />
     <PackageReference Include="System.Management" Version="10.0.2" />
     <PackageReference Include="Microsoft.Extensions.Configuration" Version="10.0.1" />
