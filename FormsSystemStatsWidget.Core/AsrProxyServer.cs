@@ -41,6 +41,14 @@ namespace FormsSystemStatsWidget.Core
         private volatile bool _disposed;
         private volatile bool _listening;
 
+        /// <summary>
+        /// Optional directory with the llama.cpp web UI static files
+        /// (index.html, bundle.js, bundle.css, loading.html). When set, the proxy
+        /// serves them so the browser can open the UI at the proxy base URL and
+        /// talk to the main llama-server through this proxy.
+        /// </summary>
+        private readonly string? _webUiDir;
+
         /// <summary>Set when the background listen loop could not bind its port.</summary>
         public string? StartError { get; private set; }
 
@@ -55,6 +63,53 @@ namespace FormsSystemStatsWidget.Core
             TargetBaseUrl = targetBaseUrl;
             _targetApiKey = string.IsNullOrWhiteSpace(targetApiKey) ? null : targetApiKey.Trim();
             _cts = new CancellationTokenSource();
+            // Default web UI directory: the llama.cpp build output inside this repo
+            // (tools/ui/dist). Falls back to null when the build does not exist.
+            _webUiDir = FindDefaultWebUiDir();
+        }
+
+        /// <summary>
+        /// Locates the llama.cpp web UI build output (index.html + bundle.js).
+        /// Searches the repository layout (llama.cpp/build/tools/ui/dist) and the
+        /// installed llama.cpp directory next to the executable. Returns null when
+        /// no UI build is available.
+        /// </summary>
+        private static string? FindDefaultWebUiDir()
+        {
+            string?[] candidates =
+            [
+                // Repository checkout: <repo>/llama.cpp/build/tools/ui/dist
+                System.IO.Path.Combine(AppContext.BaseDirectory, "llama.cpp", "build", "tools", "ui", "dist"),
+                // Walk up from the executable towards the repo root looking for it.
+                SearchUpwardsForWebUi(AppContext.BaseDirectory),
+            ];
+
+            foreach (string? candidate in candidates)
+            {
+                if (candidate is not null && File.Exists(System.IO.Path.Combine(candidate, "index.html")))
+                {
+                    return candidate;
+                }
+            }
+
+            return null;
+        }
+
+        private static string? SearchUpwardsForWebUi(string startDirectory)
+        {
+            DirectoryInfo? dir = new(startDirectory);
+            while (dir != null)
+            {
+                string candidate = System.IO.Path.Combine(dir.FullName, "llama.cpp", "build", "tools", "ui", "dist");
+                if (File.Exists(System.IO.Path.Combine(candidate, "index.html")))
+                {
+                    return candidate;
+                }
+
+                dir = dir.Parent;
+            }
+
+            return null;
         }
 
         /// <summary>
@@ -284,10 +339,93 @@ namespace FormsSystemStatsWidget.Core
                 return;
             }
 
+            // llama.cpp web UI: serve the static files (index.html, bundle.js,
+            // bundle.css, loading.html) from the repo build output so the browser
+            // can open the UI at the proxy base URL.
+            if (method == "GET" && TryServeWebUiFileBytes(path, out byte[]? webUiBytes, out string webUiContentType))
+            {
+                await WriteResponseAsync(stream, HttpStatusCode.OK, webUiContentType, webUiBytes!);
+                return;
+            }
+
+            // Friendly root page so a browser opening the base URL shows the
+            // service info instead of a bare 404 JSON.
+            if (method == "GET" && (path == "/" || path == string.Empty))
+            {
+                await WriteResponseAsync(stream, HttpStatusCode.OK, "text/html; charset=utf-8", """
+                    <!DOCTYPE html>
+                    <html><head><title>FSSWidget OpenAI Proxy</title></head>
+                    <body style="font-family: sans-serif; margin: 2rem;">
+                    <h1>FSSWidget OpenAI Proxy</h1>
+                    <p>This proxy forwards OpenAI chat completions and transcribes audio payloads.</p>
+                    <ul>
+                      <li><code>GET /health</code> - health check</li>
+                      <li><code>POST /v1/chat/completions</code> - chat completions (audio input is transcribed via the ASR server)</li>
+                    </ul>
+                    </body></html>
+                    """);
+                return;
+            }
+
             // Unknown endpoint - 404
             Logger.LogWarning($"[AsrProxy] Unknown endpoint {method} {path} - answering 404.");
             await WriteResponseAsync(stream, HttpStatusCode.NotFound, "application/json", JsonSerializer.Serialize(new { error = "Not found" }));
         }
+
+        /// <summary>
+        /// Maps a request path to a llama.cpp web UI file and returns its raw bytes
+        /// plus MIME type. Byte-based so large/binary assets (bundle.js ~8 MB) are
+        /// served without encoding assumptions. Path traversal is rejected.
+        /// </summary>
+        private bool TryServeWebUiFileBytes(string path, out byte[]? content, out string contentType)
+        {
+            content = null;
+            contentType = "application/octet-stream";
+
+            if (_webUiDir is null || !path.StartsWith('/'))
+            {
+                return false;
+            }
+
+            string relative = path.TrimStart('/');
+            if (relative.Length == 0)
+            {
+                relative = "index.html";
+            }
+
+            string filePath = System.IO.Path.GetFullPath(System.IO.Path.Combine(_webUiDir, relative));
+            if (!filePath.StartsWith(_webUiDir, StringComparison.OrdinalIgnoreCase) || !File.Exists(filePath))
+            {
+                return false;
+            }
+
+            try
+            {
+                content = File.ReadAllBytes(filePath);
+                contentType = GetWebUiContentType(System.IO.Path.GetExtension(filePath));
+                Logger.Log($"[AsrProxy] Serving web UI file '{relative}' ({content.Length} bytes).");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning($"[AsrProxy] Failed to read web UI file '{relative}': {ex.Message}");
+                return false;
+            }
+        }
+
+        private static string GetWebUiContentType(string extension) => extension.ToLowerInvariant() switch
+        {
+            ".html" => "text/html; charset=utf-8",
+            ".js" => "application/javascript; charset=utf-8",
+            ".css" => "text/css; charset=utf-8",
+            ".json" => "application/json; charset=utf-8",
+            ".svg" => "image/svg+xml",
+            ".png" => "image/png",
+            ".ico" => "image/x-icon",
+            ".woff" => "font/woff",
+            ".woff2" => "font/woff2",
+            _ => "application/octet-stream",
+        };
 
         private static async Task<string?> ReadLineAsync(Stream stream, CancellationToken ct)
         {

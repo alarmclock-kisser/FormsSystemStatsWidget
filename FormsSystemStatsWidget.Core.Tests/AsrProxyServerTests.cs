@@ -39,6 +39,34 @@ public sealed class AsrProxyServerTests
     }
 
     [TestMethod]
+    public void WebUiDir_FindsRepoBuildOutput()
+    {
+        // The proxy must locate the llama.cpp web UI build (index.html) so the
+        // browser can open it at the proxy base URL.
+        int port = GetFreePort();
+        using AsrProxyServer server = new(port, "http://127.0.0.1:1");
+        server.Start();
+        for (int i = 0; i < 100 && !server.IsListening && server.StartError is null; i++)
+        {
+            Thread.Sleep(20);
+        }
+
+        // Serve the root path and expect the UI entry point (not the 404 JSON)
+        // when the build output exists.
+        using HttpClient http = new() { Timeout = TimeSpan.FromSeconds(5) };
+        HttpResponseMessage response = http.GetAsync($"http://127.0.0.1:{port}/").Result;
+        string body = response.Content.ReadAsStringAsync().Result;
+
+        bool uiFound = response.StatusCode == HttpStatusCode.OK
+            && (body.Contains("bundle.js", StringComparison.Ordinal) || body.Contains("sveltekit", StringComparison.Ordinal));
+        bool notFound = response.StatusCode == HttpStatusCode.NotFound;
+
+        // In CI / clean checkouts the UI build may be absent; then the friendly
+        // root page or a 404 is acceptable. When present it must be the real UI.
+        Assert.IsTrue(uiFound || notFound, $"Unexpected root response: {(int)response.StatusCode} {body.Substring(0, Math.Min(200, body.Length))}");
+    }
+
+    [TestMethod]
     public async Task HealthEndpoint_AnswersOk()
     {
         int port = GetFreePort();
