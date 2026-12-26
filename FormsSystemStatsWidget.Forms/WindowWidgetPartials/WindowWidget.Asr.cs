@@ -374,6 +374,10 @@ namespace FormsSystemStatsWidget.Forms
             else
             {
                 this.StartAsrProxyServer();
+                if (this._asrProxyServer is { } server)
+                {
+                    this.NotifyProxyStartErrorIfAny(server);
+                }
             }
         }
 
@@ -404,6 +408,34 @@ namespace FormsSystemStatsWidget.Forms
             {
                 Logger.Log($"[AsrProxy] Failed to start: {ex.Message}");
                 _ = MessageBox.Show(this, $"OpenAI proxy failed to start:{Environment.NewLine}{ex.Message}", "ASR Proxy", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+
+        /// <summary>
+        /// Waits briefly for the background listen loop to bind its prefix and
+        /// reports a binding failure (e.g. the proxy port is already taken by the
+        /// ASR server or another process) to the user. Called from the proxy
+        /// toggle so the user gets immediate feedback instead of a silent failure.
+        /// </summary>
+        private async void NotifyProxyStartErrorIfAny(AsrProxyServer server)
+        {
+            // Give the background task a moment to bind (or fail). 400 ms is
+            // plenty for a local HttpListener.Start() which either succeeds or
+            // throws immediately.
+            for (int i = 0; i < 8 && server.StartError is null && server.IsListening is false; i++)
+            {
+                await Task.Delay(50);
+            }
+
+            if (server.StartError is not null)
+            {
+                Logger.LogError($"[AsrProxy] Proxy could not bind on http://localhost:{this.GetAsrProxyPortFromUi()} - {server.StartError}");
+                _ = MessageBox.Show(
+                    this,
+                    $"OpenAI proxy could not start on port {this.GetAsrProxyPortFromUi()}:{Environment.NewLine}{server.StartError}{Environment.NewLine}{Environment.NewLine}" +
+                    "The port is probably already in use (e.g. by the ASR server). Change the proxy port in the ASR menu and try again.",
+                    "ASR Proxy", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                this.StopAsrProxyServer();
             }
         }
 

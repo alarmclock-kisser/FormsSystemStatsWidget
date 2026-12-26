@@ -25,14 +25,24 @@ namespace FormsSystemStatsWidget.Core
         private readonly HttpClient _httpClient;
         private readonly CancellationTokenSource _cts;
         private readonly Task _runTask;
-        private readonly string _listenPrefix;
+        private string _listenPrefix;
+        private readonly int _listenPort;
         private readonly string? _targetApiKey;
         private bool _disposed;
+
+        /// <summary>Set when the background listen loop could not bind its prefix.</summary>
+        public string? StartError { get; private set; }
+
+        /// <summary>True once the listener has successfully bound and is accepting requests.</summary>
+        public bool IsListening => _listener.IsListening && !_disposed;
 
         public AsrProxyServer(int listenPort, string targetBaseUrl = "http://127.0.0.1:9931", string? targetApiKey = null)
         {
             _listener = new HttpListener();
-            _listenPrefix = $"http://localhost:{listenPort}/";
+            // Listen on all interfaces so the proxy is reachable from the LAN /
+            // phone (the ASR server itself already binds 0.0.0.0 via --host).
+            _listenPort = listenPort;
+            _listenPrefix = $"http://+:{listenPort}/";
             _listener.Prefixes.Add(_listenPrefix);
             _httpClient = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
             TargetBaseUrl = targetBaseUrl;
@@ -52,11 +62,32 @@ namespace FormsSystemStatsWidget.Core
 
         private async Task RunAsync(CancellationToken ct)
         {
+            // Try binding on all interfaces first (reachable from the LAN/phone);
+            // HttpListener needs a URL ACL or admin rights for the '+' prefix, so
+            // fall back to localhost-only when that fails. The fallback keeps the
+            // proxy usable on the local machine even without elevated rights.
             try
             {
                 _listener.Start();
                 Logger.Log($"[AsrProxy] Listening on {_listenPrefix} -> forwarding chat completions to {TargetBaseUrl}{(_targetApiKey != null ? " (configured API key)" : string.Empty)}");
+            }
+            catch (HttpListenerException) when (_listenPrefix.StartsWith("http://+:", StringComparison.OrdinalIgnoreCase))
+            {
+                _listener.Prefixes.Clear();
+                _listenPrefix = $"http://localhost:{_listenPort}/";
+                _listener.Prefixes.Add(_listenPrefix);
+                _listener.Start();
+                Logger.Log($"[AsrProxy] '+' prefix not available (no URL ACL/admin rights) - listening on {_listenPrefix} only.");
+            }
+            catch (Exception ex)
+            {
+                StartError = ex.Message;
+                Logger.LogError($"[AsrProxy] Listen loop failed on {_listenPrefix}: {ex.Message}");
+                return;
+            }
 
+            try
+            {
                 while (!ct.IsCancellationRequested && _listener.IsListening)
                 {
                     HttpListenerContext? ctx = null;
@@ -80,7 +111,8 @@ namespace FormsSystemStatsWidget.Core
             }
             catch (Exception ex)
             {
-                Logger.Log($"[AsrProxy] Run loop error: {ex.Message}");
+                StartError = ex.Message;
+                Logger.LogError($"[AsrProxy] Listen loop failed on {_listenPrefix}: {ex.Message}");
             }
         }
 
