@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows.Forms;
@@ -49,6 +50,8 @@ namespace FormsSystemStatsWidget.Forms
         private ToolStripTextBox? _boxAsrProxyPort;
         private ToolStripTextBox? _boxAsrProxyTargetUrl;
         private ToolStripTextBox? _boxAsrProxyApiKey;
+        private ToolStripTextBox? _boxAsrProxySslCert;
+        private ToolStripTextBox? _boxAsrProxySslKey;
 
         // ------------------------------------------------------------------
         // Menu construction (built in code, same pattern as the OnnxGenai submenus)
@@ -156,6 +159,29 @@ namespace FormsSystemStatsWidget.Forms
             var proxyKeyMenu = new ToolStripMenuItem("Proxy API Key");
             proxyKeyMenu.DropDownItems.Add(this._boxAsrProxyApiKey);
 
+            // Optional PEM certificate/key pair so the proxy can serve HTTPS (the
+            // phone may insist on https for voice uploads). Same files the ASR
+            // llama-server uses via --ssl-cert-file/--ssl-key-file.
+            this._boxAsrProxySslCert = new ToolStripTextBox
+            {
+                Size = new Size(260, 23),
+                ToolTipText = "Optional path to a PEM certificate (e.g. C:\\Users\\op\\Documents\\Models\\ssl\\cert.pem). When set together with the key, the proxy also serves https://+:<proxy port>/."
+            };
+            this._boxAsrProxySslCert.KeyDown += this.BoxAsrProxySsl_KeyDown;
+
+            var proxySslCertMenu = new ToolStripMenuItem("Proxy SSL Cert (PEM)");
+            proxySslCertMenu.DropDownItems.Add(this._boxAsrProxySslCert);
+
+            this._boxAsrProxySslKey = new ToolStripTextBox
+            {
+                Size = new Size(260, 23),
+                ToolTipText = "Optional path to the PEM private key (e.g. C:\\Users\\op\\Documents\\Models\\ssl\\key.pem). Required for the proxy HTTPS listener."
+            };
+            this._boxAsrProxySslKey.KeyDown += this.BoxAsrProxySsl_KeyDown;
+
+            var proxySslKeyMenu = new ToolStripMenuItem("Proxy SSL Key (PEM)");
+            proxySslKeyMenu.DropDownItems.Add(this._boxAsrProxySslKey);
+
             this._menuAsrProxy = new ToolStripMenuItem("Start OpenAI Proxy")
             {
                 ToolTipText = "Starts a pure OpenAI-to-OpenAI proxy on the proxy port: audio payloads are transcribed via the ASR server, everything else is forwarded 1:1 to the proxy target URL (default http://127.0.0.1:9931). No Ollama API translation."
@@ -179,6 +205,8 @@ namespace FormsSystemStatsWidget.Forms
                 proxyPortMenu,
                 proxyTargetMenu,
                 proxyKeyMenu,
+                proxySslCertMenu,
+                proxySslKeyMenu,
                 this._menuAsrProxy,
             });
 
@@ -197,7 +225,8 @@ namespace FormsSystemStatsWidget.Forms
         private void ApplyAsrPersistentSettings()
         {
             if (this._comboAsrModels == null || this._boxAsrPort == null || this._boxAsrExtraArgs == null || this._menuAsrForwarding == null
-                || this._boxAsrProxyTargetUrl == null || this._boxAsrProxyApiKey == null)
+                || this._boxAsrProxyTargetUrl == null || this._boxAsrProxyApiKey == null
+                || this._boxAsrProxySslCert == null || this._boxAsrProxySslKey == null)
             {
                 return;
             }
@@ -225,6 +254,8 @@ namespace FormsSystemStatsWidget.Forms
                 this._boxAsrProxyPort!.Text = this._persistentSettings.AsrProxyPort.ToString(CultureInfo.InvariantCulture);
                 this._boxAsrProxyTargetUrl!.Text = this._persistentSettings.AsrProxyTargetUrl;
                 this._boxAsrProxyApiKey!.Text = ProtectedSecretStore.Unprotect(this._persistentSettings.AsrProxyApiKeyProtected);
+                this._boxAsrProxySslCert!.Text = this._persistentSettings.AsrProxySslCertPath;
+                this._boxAsrProxySslKey!.Text = this._persistentSettings.AsrProxySslKeyPath;
             }
             finally
             {
@@ -247,6 +278,8 @@ namespace FormsSystemStatsWidget.Forms
             this._persistentSettings.AsrProxyTargetUrl = this.GetAsrProxyTargetUrlFromUi();
             this._persistentSettings.AsrProxyApiKeyProtected =
                 ProtectedSecretStore.Protect(this._boxAsrProxyApiKey?.Text?.Trim());
+            this._persistentSettings.AsrProxySslCertPath = this._boxAsrProxySslCert?.Text?.Trim() ?? string.Empty;
+            this._persistentSettings.AsrProxySslKeyPath = this._boxAsrProxySslKey?.Text?.Trim() ?? string.Empty;
             this.SavePersistentSettings();
         }
 
@@ -398,11 +431,25 @@ namespace FormsSystemStatsWidget.Forms
                 apiKey = this._boxAsrProxyApiKey?.Text?.Trim();
             }
 
+            // Optional HTTPS: use the PEM cert/key pair when both paths are set and exist.
+            string certPath = this._boxAsrProxySslCert?.Text?.Trim() ?? string.Empty;
+            string keyPath = this._boxAsrProxySslKey?.Text?.Trim() ?? string.Empty;
+            bool useSsl = !string.IsNullOrWhiteSpace(certPath) && !string.IsNullOrWhiteSpace(keyPath)
+                && File.Exists(certPath) && File.Exists(keyPath);
+            if (!string.IsNullOrWhiteSpace(certPath) && !string.IsNullOrWhiteSpace(keyPath) && !useSsl)
+            {
+                Logger.LogWarning($"[AsrProxy] SSL cert/key path missing ({certPath} / {keyPath}) - starting plain HTTP only.");
+            }
+
             try
             {
-                this._asrProxyServer = new AsrProxyServer(port, targetUrl, apiKey);
+                this._asrProxyServer = useSsl
+                    ? new AsrProxyServer(port, targetUrl, apiKey, certPath, keyPath)
+                    : new AsrProxyServer(port, targetUrl, apiKey);
+                this._asrProxyServer.Start();
                 this._menuAsrProxy!.Text = "Stop OpenAI Proxy";
-                Logger.Log($"[AsrProxy] OpenAI proxy started on http://localhost:{port} (target: {targetUrl}).");
+                string scheme = useSsl ? "https" : "http";
+                Logger.Log($"[AsrProxy] OpenAI proxy started on {scheme}://localhost:{port} (target: {targetUrl}).");
             }
             catch (Exception ex)
             {
@@ -506,6 +553,25 @@ namespace FormsSystemStatsWidget.Forms
             e.SuppressKeyPress = true;
 
             // Restart the proxy if it is running, so the new key takes effect.
+            if (this._asrProxyServer is not null)
+            {
+                this.RestartAsrProxyServer();
+            }
+
+            this.SaveAsrSettings();
+        }
+
+        private void BoxAsrProxySsl_KeyDown(object? sender, KeyEventArgs e)
+        {
+            if (e.KeyCode != Keys.Enter)
+            {
+                return;
+            }
+
+            e.Handled = true;
+            e.SuppressKeyPress = true;
+
+            // Restart the proxy if it is running, so a changed certificate takes effect.
             if (this._asrProxyServer is not null)
             {
                 this.RestartAsrProxyServer();

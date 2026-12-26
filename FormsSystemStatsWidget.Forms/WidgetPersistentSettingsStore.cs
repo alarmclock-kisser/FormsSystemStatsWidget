@@ -93,6 +93,12 @@ namespace FormsSystemStatsWidget.Forms
         // The API key is stored as a DPAPI-protected base64 blob, never as plaintext.
         public string AsrProxyTargetUrl { get; set; } = "http://127.0.0.1:9931";
         public string AsrProxyApiKeyProtected { get; set; } = string.Empty;
+
+        // Optional PEM certificate/key pair for the proxy so it can serve HTTPS
+        // (same files the ASR llama-server uses via --ssl-cert-file/--ssl-key-file).
+        // Empty = plain HTTP only.
+        public string AsrProxySslCertPath { get; set; } = string.Empty;
+        public string AsrProxySslKeyPath { get; set; } = string.Empty;
         public string AdditionalLoadArgs { get; set; } = "--mlock -t 4 -tb 4";
         public Point WidgetPosition { get; set; } = new(0, 0);
         public int WidgetMonitorId { get; set; } = 0;

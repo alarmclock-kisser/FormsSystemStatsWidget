@@ -4,6 +4,10 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -16,168 +20,332 @@ namespace FormsSystemStatsWidget.Core
     /// A lightweight OpenAI-compatible reverse proxy with ASR audio forwarding.
     /// Listens on a configurable port (default 9000), accepts POST /v1/chat/completions,
     /// transcribes any audio payloads via the ASR server, and forwards the modified
-    /// request to the llama-server (default port 8080) with a 1:1 response pass-through.
+    /// request to the llama-server with a 1:1 response pass-through.
     /// No Ollama API translation - pure OpenAI-to-OpenAI gateway.
+    ///
+    /// Implemented on a raw TcpListener instead of HttpListener: HttpListener runs on
+    /// HTTP.sys, whose TLS certificates must be bound machine-wide via
+    /// "netsh http add sslcert" (admin rights), and whose "+" prefixes need URL ACLs.
+    /// A raw socket needs neither, so the proxy can serve HTTPS straight from the same
+    /// PEM cert/key files the ASR llama-server uses (--ssl-cert-file/--ssl-key-file).
     /// </summary>
     public sealed class AsrProxyServer : IDisposable
     {
-        private readonly HttpListener _listener;
+        private readonly TcpListener _listener;
         private readonly HttpClient _httpClient;
         private readonly CancellationTokenSource _cts;
-        private readonly Task _runTask;
-        private string _listenPrefix;
+        private Task? _runTask;
         private readonly int _listenPort;
         private readonly string? _targetApiKey;
-        private bool _disposed;
+        private readonly X509Certificate2? _certificate;
+        private volatile bool _disposed;
+        private volatile bool _listening;
 
-        /// <summary>Set when the background listen loop could not bind its prefix.</summary>
+        /// <summary>Set when the background listen loop could not bind its port.</summary>
         public string? StartError { get; private set; }
 
         /// <summary>True once the listener has successfully bound and is accepting requests.</summary>
-        public bool IsListening => _listener.IsListening && !_disposed;
+        public bool IsListening => _listening && !_disposed;
 
         public AsrProxyServer(int listenPort, string targetBaseUrl = "http://127.0.0.1:9931", string? targetApiKey = null)
         {
-            _listener = new HttpListener();
-            // Listen on all interfaces so the proxy is reachable from the LAN /
-            // phone (the ASR server itself already binds 0.0.0.0 via --host).
             _listenPort = listenPort;
-            _listenPrefix = $"http://+:{listenPort}/";
-            _listener.Prefixes.Add(_listenPrefix);
+            _listener = new TcpListener(IPAddress.Any, listenPort);
             _httpClient = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
             TargetBaseUrl = targetBaseUrl;
             _targetApiKey = string.IsNullOrWhiteSpace(targetApiKey) ? null : targetApiKey.Trim();
             _cts = new CancellationTokenSource();
+        }
+
+        /// <summary>
+        /// Starts the proxy with HTTPS enabled when a PEM certificate/key pair is
+        /// available (same cert files the ASR llama-server uses). The port then
+        /// speaks TLS; clients connect with https://.
+        /// </summary>
+        public AsrProxyServer(int listenPort, string targetBaseUrl, string? targetApiKey, string certPemPath, string keyPemPath)
+            : this(listenPort, targetBaseUrl, targetApiKey)
+        {
+            try
+            {
+                string certPem = File.ReadAllText(certPemPath);
+                string keyPem = File.ReadAllText(keyPemPath);
+                X509Certificate2 loaded = X509Certificate2.CreateFromPem(certPem, keyPem);
+
+                // Round-trip through PKCS#12: CreateFromPem hands back an ephemeral
+                // key that SslStream cannot always use for server authentication on
+                // Windows; the PFX round-trip materializes a usable key handle.
+                _certificate = new X509Certificate2(loaded.Export(X509ContentType.Pfx, string.Empty));
+                loaded.Dispose();
+                Logger.Log($"[AsrProxy] HTTPS enabled with certificate '{_certificate.Subject}'.");
+            }
+            catch (Exception ex)
+            {
+                Logger.LogWarning($"[AsrProxy] Could not load SSL certificate ({certPemPath}, {keyPemPath}): {ex.Message} - continuing with plain HTTP.");
+            }
+        }
+
+        /// <summary>Binds the listen port and starts accepting connections. Must be called once after construction.</summary>
+        public void Start()
+        {
             _runTask = Task.Run(() => RunAsync(_cts.Token));
         }
 
         public string TargetBaseUrl { get; }
-        public bool IsRunning => _listener.IsListening && !_disposed;
+
+        /// <summary>The scheme clients must use for this proxy ("https" when a certificate is configured).</summary>
+        public string ListenScheme => _certificate is null ? "http" : "https";
 
         public void Stop()
         {
+            _listening = false;
             _cts.Cancel();
             try { _listener.Stop(); } catch { }
         }
 
         private async Task RunAsync(CancellationToken ct)
         {
-            // Try binding on all interfaces first (reachable from the LAN/phone);
-            // HttpListener needs a URL ACL or admin rights for the '+' prefix, so
-            // fall back to localhost-only when that fails. The fallback keeps the
-            // proxy usable on the local machine even without elevated rights.
             try
             {
                 _listener.Start();
-                Logger.Log($"[AsrProxy] Listening on {_listenPrefix} -> forwarding chat completions to {TargetBaseUrl}{(_targetApiKey != null ? " (configured API key)" : string.Empty)}");
-            }
-            catch (HttpListenerException) when (_listenPrefix.StartsWith("http://+:", StringComparison.OrdinalIgnoreCase))
-            {
-                _listener.Prefixes.Clear();
-                _listenPrefix = $"http://localhost:{_listenPort}/";
-                _listener.Prefixes.Add(_listenPrefix);
-                _listener.Start();
-                Logger.Log($"[AsrProxy] '+' prefix not available (no URL ACL/admin rights) - listening on {_listenPrefix} only.");
+                _listening = true;
+                Logger.Log($"[AsrProxy] Listening on {(_certificate is null ? "http" : "https")}://+:{_listenPort} -> forwarding chat completions to {TargetBaseUrl}{(_targetApiKey != null ? " (configured API key)" : string.Empty)}");
             }
             catch (Exception ex)
             {
                 StartError = ex.Message;
-                Logger.LogError($"[AsrProxy] Listen loop failed on {_listenPrefix}: {ex.Message}");
+                Logger.LogError($"[AsrProxy] Could not bind port {_listenPort}: {ex.Message}");
                 return;
             }
 
-            try
+            while (!ct.IsCancellationRequested && !_disposed)
             {
-                while (!ct.IsCancellationRequested && _listener.IsListening)
+                TcpClient client;
+                try
                 {
-                    HttpListenerContext? ctx = null;
-                    try
-                    {
-                        Task<HttpListenerContext> receiveTask = _listener.GetContextAsync();
-                        ct.Register(() => _listener.Stop());
-                        ctx = await receiveTask;
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        break;
-                    }
-                    catch (HttpListenerException)
-                    {
-                        break;
-                    }
-
-                    _ = Task.Run(() => HandleRequestAsync(ctx, ct), ct);
+                    client = await _listener.AcceptTcpClientAsync(ct);
                 }
-            }
-            catch (Exception ex)
-            {
-                StartError = ex.Message;
-                Logger.LogError($"[AsrProxy] Listen loop failed on {_listenPrefix}: {ex.Message}");
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (SocketException)
+                {
+                    // Listener stopped while accepting - shut down.
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
+
+                _ = Task.Run(() => HandleConnectionAsync(client, ct), ct);
             }
         }
 
-        private async Task HandleRequestAsync(HttpListenerContext ctx, CancellationToken ct)
+        private async Task HandleConnectionAsync(TcpClient client, CancellationToken ct)
         {
             try
             {
-                string path = ctx.Request.Url?.AbsolutePath ?? "";
-                string method = ctx.Request.HttpMethod;
-
-                // Detailed request tracing: every proxied call is logged with its
-                // method/path/content-length so the debug log shows the full call
-                // graph (client -> proxy -> ASR -> target server).
-                Logger.LogCallWithArgs("[AsrProxy] Request received",
-                    ("method", method),
-                    ("path", path),
-                    ("contentLength", ctx.Request.ContentLength64),
-                    ("remote", ctx.Request.RemoteEndPoint?.ToString()));
-
-                if (method == "OPTIONS")
+                using (client)
                 {
-                    await HandleOptionsAsync(ctx);
-                    return;
-                }
+                    Stream stream = client.GetStream();
 
-                if (method == "POST" && path == "/v1/chat/completions")
-                {
-                    await HandleChatCompletionsAsync(ctx, ct);
-                    return;
+                    if (_certificate is not null)
+                    {
+                        // NOTE: the SslStream must stay alive for the whole request
+                        // handling, so it is disposed here (not via 'using var' in an
+                        // inner block that would end before HandleHttpAsync runs).
+                        using var ssl = new SslStream(stream, leaveInnerStreamOpen: false);
+                        await ssl.AuthenticateAsServerAsync(_certificate, clientCertificateRequired: false,
+                            enabledSslProtocols: SslProtocols.Tls12 | SslProtocols.Tls13, checkCertificateRevocation: false);
+                        await HandleHttpAsync(ssl, ct);
+                    }
+                    else
+                    {
+                        await HandleHttpAsync(stream, ct);
+                    }
                 }
-
-                if (method == "GET" && path == "/health")
-                {
-                    await HandleHealthAsync(ctx);
-                    return;
-                }
-
-                // Unknown endpoint - 404
-                Logger.LogWarning($"[AsrProxy] Unknown endpoint {method} {path} - answering 404.");
-                await WriteJsonAsync(ctx, HttpStatusCode.NotFound, new { error = "Not found" });
+            }
+            catch (AuthenticationException ex)
+            {
+                Logger.LogWarning($"[AsrProxy] TLS handshake failed: {ex.Message}");
+            }
+            catch (IOException)
+            {
+                // Client hung up mid-request - nothing to do.
+            }
+            catch (OperationCanceledException)
+            {
+                // Shutdown.
             }
             catch (Exception ex)
             {
-                Logger.LogException(ex, "[AsrProxy] Request error");
-                await WriteJsonAsync(ctx, HttpStatusCode.InternalServerError, new { error = ex.Message });
+                Logger.LogException(ex, "[AsrProxy] Connection error");
             }
         }
 
-        private async Task HandleOptionsAsync(HttpListenerContext ctx)
+        private async Task HandleHttpAsync(Stream stream, CancellationToken ct)
         {
-            ctx.Response.StatusCode = 200;
-            ctx.Response.Headers.Add("Access-Control-Allow-Origin", "*");
-            ctx.Response.Headers.Add("Access-Control-Allow-Methods", "POST, GET, OPTIONS");
-            ctx.Response.Headers.Add("Access-Control-Allow-Headers", "Content-Type, Authorization");
-            ctx.Response.Close();
+            // Request line + headers, terminated by the blank CRLF line.
+            List<string> headerLines = [];
+            byte[]? body = null;
+
+            while (true)
+            {
+                string line = await ReadLineAsync(stream, ct);
+                if (line is null)
+                {
+                    return; // Client closed before finishing the headers.
+                }
+
+                if (line.Length == 0)
+                {
+                    break; // End of headers.
+                }
+
+                headerLines.Add(line);
+            }
+
+            if (headerLines.Count == 0)
+            {
+                return;
+            }
+
+            string[] requestParts = headerLines[0].Split(' ', 3);
+            if (requestParts.Length < 2)
+            {
+                await WriteResponseAsync(stream, HttpStatusCode.BadRequest, "application/json", JsonSerializer.Serialize(new { error = "Malformed request line" }));
+                return;
+            }
+
+            string method = requestParts[0];
+            string path = requestParts[1];
+            Dictionary<string, string> headers = new(StringComparer.OrdinalIgnoreCase);
+            for (int i = 1; i < headerLines.Count; i++)
+            {
+                int colon = headerLines[i].IndexOf(':');
+                if (colon > 0)
+                {
+                    headers[headerLines[i][..colon].Trim()] = headerLines[i][(colon + 1)..].Trim();
+                }
+            }
+
+            // Detailed request tracing: every proxied call is logged with its
+            // method/path/content-length so the debug log shows the full call
+            // graph (client -> proxy -> ASR -> target server).
+            headers.TryGetValue("Content-Length", out string? contentLengthHeader);
+            bool chunkedRequest = headers.TryGetValue("Transfer-Encoding", out string? transferEncoding)
+                && transferEncoding.Contains("chunked", StringComparison.OrdinalIgnoreCase);
+            Logger.LogCallWithArgs("[AsrProxy] Request received",
+                ("method", method),
+                ("path", path),
+                ("contentLength", chunkedRequest ? "chunked" : contentLengthHeader ?? "0"),
+                ("remote", "tcp"));
+
+            if (chunkedRequest)
+            {
+                body = await ReadChunkedBodyAsync(stream, ct);
+            }
+            else if (int.TryParse(contentLengthHeader, out int length) && length > 0)
+            {
+                body = new byte[length];
+                await stream.ReadExactlyAsync(body, ct);
+            }
+
+            string bodyText = body is null ? string.Empty : Encoding.UTF8.GetString(body);
+
+            if (method == "OPTIONS")
+            {
+                await HandleOptionsAsync(stream);
+                return;
+            }
+
+            if (method == "POST" && path == "/v1/chat/completions")
+            {
+                await HandleChatCompletionsAsync(stream, bodyText, headers, ct);
+                return;
+            }
+
+            if (method == "GET" && path == "/health")
+            {
+                await HandleHealthAsync(stream);
+                return;
+            }
+
+            // Unknown endpoint - 404
+            Logger.LogWarning($"[AsrProxy] Unknown endpoint {method} {path} - answering 404.");
+            await WriteResponseAsync(stream, HttpStatusCode.NotFound, "application/json", JsonSerializer.Serialize(new { error = "Not found" }));
         }
 
-        private async Task HandleHealthAsync(HttpListenerContext ctx)
+        private static async Task<string?> ReadLineAsync(Stream stream, CancellationToken ct)
         {
-            await WriteJsonAsync(ctx, HttpStatusCode.OK, new { status = "ok" });
+            List<byte> bytes = [];
+            while (true)
+            {
+                int b = stream.ReadByte();
+                if (b < 0)
+                {
+                    return bytes.Count == 0 ? null : Encoding.UTF8.GetString([.. bytes]);
+                }
+
+                if (b == '\n')
+                {
+                    // Strip a trailing CR before the LF.
+                    if (bytes.Count > 0 && bytes[^1] == '\r')
+                    {
+                        bytes.RemoveAt(bytes.Count - 1);
+                    }
+
+                    return Encoding.UTF8.GetString([.. bytes]);
+                }
+
+                bytes.Add((byte)b);
+            }
         }
 
-        private async Task HandleChatCompletionsAsync(HttpListenerContext ctx, CancellationToken ct)
+        private static async Task<byte[]> ReadChunkedBodyAsync(Stream stream, CancellationToken ct)
         {
-            string body = await ReadBodyAsync(ctx.Request);
+            MemoryStream result = new();
+            while (true)
+            {
+                string sizeLine = await ReadLineAsync(stream, ct) ?? string.Empty;
+                int semi = sizeLine.IndexOf(';');
+                if (semi >= 0)
+                {
+                    sizeLine = sizeLine[..semi];
+                }
+
+                if (!int.TryParse(sizeLine.Trim(), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out int chunkSize) || chunkSize <= 0)
+                {
+                    break; // Last chunk (or malformed) - stop.
+                }
+
+                byte[] chunk = new byte[chunkSize];
+                await stream.ReadExactlyAsync(chunk, ct);
+                await result.WriteAsync(chunk, ct);
+                _ = await ReadLineAsync(stream, ct); // Trailing CRLF after the chunk.
+            }
+
+            return result.ToArray();
+        }
+
+        private static async Task HandleOptionsAsync(Stream stream)
+        {
+            await WriteResponseAsync(stream, HttpStatusCode.OK, "text/plain", string.Empty, new Dictionary<string, string>
+            {
+                ["Access-Control-Allow-Origin"] = "*",
+                ["Access-Control-Allow-Methods"] = "POST, GET, OPTIONS",
+                ["Access-Control-Allow-Headers"] = "Content-Type, Authorization",
+            });
+        }
+
+        private static async Task HandleHealthAsync(Stream stream)
+        {
+            await WriteResponseAsync(stream, HttpStatusCode.OK, "application/json", JsonSerializer.Serialize(new { status = "ok" }));
+        }
+
+        private async Task HandleChatCompletionsAsync(Stream stream, string body, Dictionary<string, string> headers, CancellationToken ct)
+        {
             JsonNode? json = JsonNode.Parse(body);
 
             Logger.LogCallWithArgs("[AsrProxy] Chat completion parsed",
@@ -189,7 +357,7 @@ namespace FormsSystemStatsWidget.Core
             if (json?["messages"] is not JsonArray messages)
             {
                 Logger.LogWarning("[AsrProxy] Request has no 'messages' array - answering 400.");
-                await WriteJsonAsync(ctx, HttpStatusCode.BadRequest, new { error = "Missing 'messages' array" });
+                await WriteResponseAsync(stream, HttpStatusCode.BadRequest, "application/json", JsonSerializer.Serialize(new { error = "Missing 'messages' array" }));
                 return;
             }
 
@@ -198,7 +366,7 @@ namespace FormsSystemStatsWidget.Core
             if (!asrResult.Success)
             {
                 Logger.LogError($"[AsrProxy] ASR replacement failed: {asrResult.Error}");
-                await WriteJsonAsync(ctx, HttpStatusCode.BadGateway, new { error = asrResult.Error });
+                await WriteResponseAsync(stream, HttpStatusCode.BadGateway, "application/json", JsonSerializer.Serialize(new { error = asrResult.Error }));
                 return;
             }
 
@@ -206,9 +374,12 @@ namespace FormsSystemStatsWidget.Core
                 ("audioPayloads", asrResult.AudioPayloadCount),
                 ("transcribed", asrResult.TranscribedCount));
 
-            // Forward the modified request to the llama-server.
+            // Forward the modified request to the llama-server. Deep-clone the whole
+            // tree first, then re-attach the (in-place modified) messages array as a
+            // clone - assigning the original node would fail because it already has
+            // a parent (the source document).
             JsonObject forward = (JsonObject)json.DeepClone();
-            forward["messages"] = messages;
+            forward["messages"] = (JsonNode?)messages.DeepClone();
 
             string jsonForward = forward.ToJsonString();
             using var content = new StringContent(jsonForward, Encoding.UTF8, "application/json");
@@ -221,7 +392,7 @@ namespace FormsSystemStatsWidget.Core
             // Authorization: pass the client's header through when it sent one;
             // otherwise use the configured target API key (so the proxy can bridge
             // to a protected OpenAI-compatible endpoint).
-            string? auth = ctx.Request.Headers["Authorization"];
+            string? auth = headers.GetValueOrDefault("Authorization");
             if (!string.IsNullOrWhiteSpace(auth))
             {
                 request.Headers.TryAddWithoutValidation("Authorization", auth);
@@ -241,40 +412,52 @@ namespace FormsSystemStatsWidget.Core
             }
 
             Logger.LogCallWithArgs("[AsrProxy] Forwarding to target", ("url", $"{TargetBaseUrl}/v1/chat/completions"));
-            using HttpResponseMessage response = await _httpClient.SendAsync(request, ct);
+            using HttpResponseMessage response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
 
-            // 1:1 response pass-through.
+            // 1:1 response pass-through (buffered; the proxy is not a streaming gateway).
             byte[] responseBody = await response.Content.ReadAsByteArrayAsync(ct);
             Logger.LogCallWithArgs("[AsrProxy] Target answered",
                 ("status", (int)response.StatusCode),
                 ("responseBytes", responseBody.Length));
 
-            ctx.Response.StatusCode = (int)response.StatusCode;
-            ctx.Response.ContentType = response.Content.Headers.ContentType?.ToString() ?? "application/json";
-            foreach (var header in response.Content.Headers)
+            string contentType = response.Content.Headers.ContentType?.ToString() ?? "application/json";
+            await WriteResponseAsync(stream, response.StatusCode, contentType, responseBody);
+        }
+
+        private static async Task WriteResponseAsync(Stream stream, HttpStatusCode status, string contentType, string body, Dictionary<string, string>? extraHeaders = null)
+            => await WriteResponseAsync(stream, status, contentType, Encoding.UTF8.GetBytes(body), extraHeaders);
+
+        private static async Task WriteResponseAsync(Stream stream, HttpStatusCode status, string contentType, byte[] body, Dictionary<string, string>? extraHeaders = null)
+        {
+            StringBuilder head = new();
+            _ = head.Append("HTTP/1.1 ").Append((int)status).Append(' ').Append(ReasonPhrase(status)).Append("\r\n");
+            _ = head.Append("Content-Type: ").Append(contentType).Append("\r\n");
+            _ = head.Append("Content-Length: ").Append(body.Length).Append("\r\n");
+            _ = head.Append("Connection: close\r\n");
+            if (extraHeaders is not null)
             {
-                ctx.Response.Headers[header.Key] = string.Join(", ", header.Value);
+                foreach (KeyValuePair<string, string> header in extraHeaders)
+                {
+                    _ = head.Append(header.Key).Append(": ").Append(header.Value).Append("\r\n");
+                }
             }
 
-            await ctx.Response.OutputStream.WriteAsync(responseBody, ct);
-            ctx.Response.Close();
+            _ = head.Append("\r\n");
+            byte[] headBytes = Encoding.UTF8.GetBytes(head.ToString());
+            await stream.WriteAsync(headBytes);
+            await stream.WriteAsync(body);
+            await stream.FlushAsync();
         }
 
-        private static async Task<string> ReadBodyAsync(HttpListenerRequest request)
+        private static string ReasonPhrase(HttpStatusCode status) => status switch
         {
-            using var reader = new StreamReader(request.InputStream, request.ContentEncoding);
-            return await reader.ReadToEndAsync();
-        }
-
-        private static async Task WriteJsonAsync(HttpListenerContext ctx, HttpStatusCode status, object obj)
-        {
-            ctx.Response.StatusCode = (int)status;
-            ctx.Response.ContentType = "application/json";
-            string json = JsonSerializer.Serialize(obj);
-            byte[] bytes = Encoding.UTF8.GetBytes(json);
-            await ctx.Response.OutputStream.WriteAsync(bytes, 0, bytes.Length);
-            ctx.Response.Close();
-        }
+            HttpStatusCode.OK => "OK",
+            HttpStatusCode.BadRequest => "Bad Request",
+            HttpStatusCode.NotFound => "Not Found",
+            HttpStatusCode.BadGateway => "Bad Gateway",
+            HttpStatusCode.InternalServerError => "Internal Server Error",
+            _ => status.ToString(),
+        };
 
         public void Dispose()
         {
@@ -283,8 +466,8 @@ namespace FormsSystemStatsWidget.Core
 
             Stop();
             _cts.Dispose();
-            _listener.Close();
             _httpClient.Dispose();
+            _certificate?.Dispose();
         }
     }
 }
