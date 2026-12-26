@@ -81,15 +81,46 @@ public sealed class AsrProxyServerTests
     }
 
     [TestMethod]
-    public async Task UnknownEndpoint_AnswersNotFound()
+    public async Task GenericEndpoint_ForwardsToTarget()
     {
+        // The llama.cpp web UI needs endpoints the proxy does not handle itself
+        // (/props, /v1/models, /tools, ...). Those must be forwarded 1:1 to the
+        // target server so the UI works completely through the proxy.
+        int targetPort = GetFreePort();
+        HttpListener target = new();
+        target.Prefixes.Add($"http://127.0.0.1:{targetPort}/");
+        target.Start();
+        string? receivedPath = null;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                HttpListenerContext ctx = await target.GetContextAsync();
+                receivedPath = ctx.Request.Url?.PathAndQuery;
+                byte[] payload = Encoding.UTF8.GetBytes("""{"props":{"name":"llama"}}""");
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = "application/json";
+                await ctx.Response.OutputStream.WriteAsync(payload);
+                ctx.Response.Close();
+            }
+            catch
+            {
+                // Listener stopped - fine.
+            }
+        });
+
         int port = GetFreePort();
-        using AsrProxyServer server = await StartProxyAsync(port);
+        using AsrProxyServer server = await StartProxyAsync(port, $"http://127.0.0.1:{targetPort}");
 
         using HttpClient http = new() { Timeout = TimeSpan.FromSeconds(5) };
-        HttpResponseMessage response = await http.GetAsync($"http://127.0.0.1:{port}/nope");
+        HttpResponseMessage response = await http.GetAsync($"http://127.0.0.1:{port}/props?autoload=false");
+        string responseBody = await response.Content.ReadAsStringAsync();
 
-        Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        StringAssert.Contains(responseBody, "llama");
+        StringAssert.Contains(receivedPath ?? string.Empty, "/props");
+
+        target.Stop();
     }
 
     [TestMethod]

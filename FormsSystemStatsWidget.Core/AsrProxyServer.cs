@@ -372,9 +372,64 @@ namespace FormsSystemStatsWidget.Core
                 return;
             }
 
-            // Unknown endpoint - 404
-            Logger.LogWarning($"[AsrProxy] Unknown endpoint {method} {path} - answering 404.");
-            await WriteResponseAsync(stream, HttpStatusCode.NotFound, "application/json", JsonSerializer.Serialize(new { error = "Not found" }));
+            // Everything else (llama.cpp UI endpoints like /props, /v1/models,
+            // /tools, /metrics, /models, ... plus any future API) is forwarded
+            // 1:1 to the target llama-server so the served web UI works
+            // completely through the proxy.
+            await HandleGenericForwardAsync(stream, method, path, body, headers, ct);
+        }
+
+        /// <summary>
+        /// Forwards an arbitrary request (method + path + body) 1:1 to the target
+        /// llama-server and passes the response through unchanged. Used for all
+        /// endpoints the proxy does not handle itself - mainly the llama.cpp web
+        /// UI API (/props, /v1/models, /tools, ...) so the UI works through the
+        /// proxy without any special-casing.
+        /// </summary>
+        private async Task HandleGenericForwardAsync(Stream stream, string method, string path, byte[]? body, Dictionary<string, string> headers, CancellationToken ct)
+        {
+            Logger.LogCallWithArgs("[AsrProxy] Generic forward to target", ("method", method), ("path", path));
+
+            using var request = new HttpRequestMessage(new HttpMethod(method), $"{TargetBaseUrl}{path}");
+
+            if (body is not null && body.Length > 0)
+            {
+                string contentType = headers.GetValueOrDefault("Content-Type") ?? "application/json";
+                request.Content = new ByteArrayContent(body);
+                _ = request.Content.Headers.TryAddWithoutValidation("Content-Type", contentType);
+            }
+
+            // Authorization: pass the client's header through when it sent one;
+            // otherwise use the configured target API key.
+            string? auth = headers.GetValueOrDefault("Authorization");
+            if (!string.IsNullOrWhiteSpace(auth))
+            {
+                request.Headers.TryAddWithoutValidation("Authorization", auth);
+            }
+            else if (_targetApiKey != null)
+            {
+                string bearer = _targetApiKey.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+                    ? _targetApiKey
+                    : "Bearer " + _targetApiKey;
+                request.Headers.TryAddWithoutValidation("Authorization", bearer);
+            }
+
+            try
+            {
+                using HttpResponseMessage response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
+                byte[] responseBody = await response.Content.ReadAsByteArrayAsync(ct);
+                Logger.LogCallWithArgs("[AsrProxy] Target answered (generic)",
+                    ("status", (int)response.StatusCode),
+                    ("responseBytes", responseBody.Length));
+
+                string responseContentType = response.Content.Headers.ContentType?.ToString() ?? "application/json";
+                await WriteResponseAsync(stream, response.StatusCode, responseContentType, responseBody);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError($"[AsrProxy] Generic forward to {TargetBaseUrl}{path} failed: {ex.Message}");
+                await WriteResponseAsync(stream, HttpStatusCode.BadGateway, "application/json", JsonSerializer.Serialize(new { error = $"Target server unreachable: {ex.Message}" }));
+            }
         }
 
         /// <summary>
