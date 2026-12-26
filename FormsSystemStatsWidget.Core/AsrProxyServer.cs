@@ -70,14 +70,19 @@ namespace FormsSystemStatsWidget.Core
 
         /// <summary>
         /// Locates the llama.cpp web UI build output (index.html + bundle.js).
-        /// Searches the repository layout (llama.cpp/build/tools/ui/dist) and the
-        /// installed llama.cpp directory next to the executable. Returns null when
-        /// no UI build is available.
+        /// Search order:
+        /// 1. %LocalAppData%\FormsSystemStatsWidget\llama-ui (user-deployed, always writable)
+        /// 2. Repository layout (llama.cpp/build/tools/ui/dist), walking up from the executable
+        /// Returns null when no UI build is available anywhere.
         /// </summary>
         private static string? FindDefaultWebUiDir()
         {
             string?[] candidates =
             [
+                // User-deployed UI copy in AppData (writable without admin rights).
+                System.IO.Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "FormsSystemStatsWidget", "llama-ui"),
                 // Repository checkout: <repo>/llama.cpp/build/tools/ui/dist
                 System.IO.Path.Combine(AppContext.BaseDirectory, "llama.cpp", "build", "tools", "ui", "dist"),
                 // Walk up from the executable towards the repo root looking for it.
